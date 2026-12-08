@@ -20,14 +20,14 @@ function Graph({values}:{values:number[]}){const points=values.map((v,i)=>[i*280
 function Metric({label,value,detail,icon,history}:{label:string;value:string;detail:string;icon:ReactNode;history?:number[]}){return <div className="metric"><div className="metriclabel">{icon}{label}</div><strong>{value}</strong><small>{detail}</small>{history&&<Graph values={history}/>}</div>}
 function App(){
  const [page,setPage]=useState<Page>('home'),[report,setReport]=useState<Report|null>(null),[snap,setSnap]=useState<Snapshot|null>(null),[history,setHistory]=useState<{cpu:number[];ram:number[]}>({cpu:[],ram:[]}),[scanning,setScanning]=useState(false),[moving,setMoving]=useState(false),[selection,setSelection]=useState<string[]>([]),[filter,setFilter]=useState(''),[category,setCategory]=useState<Category|'all'>('all'),[sort,setSort]=useState<'size'|'name'|'date'>('size'),[offset,setOffset]=useState(0),[error,setError]=useState(''),[monitorError,setMonitorError]=useState(''),[confirm,setConfirm]=useState(false),[result,setResult]=useState<TrashReport|null>(null),[processFilter,setProcessFilter]=useState(''),[processSort,setProcessSort]=useState<'cpu'|'memory'>('cpu');
- const memoryAlerts=useMemoryAlerts(snap);
+ const memoryAlerts=useMemoryAlerts();
  const busy=useRef(false);
  const activeScan=useRef<string|null>(null),cancelPending=useRef(false);
  const [canceling,setCanceling]=useState(false),[scanNotice,setScanNotice]=useState('');
  const [provider,setProvider]=useState<Provider>(initialProvider),[aiSettings,setAiSettings]=useState(false),[aiTarget,setAiTarget]=useState<AiTarget|null>(null);
  function changeProvider(p:Provider){setProvider(p);try{localStorage.setItem('macforge.ai.provider',p)}catch{}}
 
- useEffect(()=>{let active=true;let timer:ReturnType<typeof setTimeout>;async function poll(){try{const s=await invoke<Snapshot>('snapshot');if(active){setSnap(s);setMonitorError('');setHistory(h=>({cpu:[...h.cpu,s.cpu].slice(-60),ram:[...h.ram,ratio(s.memoryUsed,s.memoryTotal)].slice(-60)}));}}catch(e){if(active)setMonitorError(err(e));}finally{if(active)timer=setTimeout(poll,2500);}}void poll();return()=>{active=false;clearTimeout(timer);};},[]);
+ useEffect(()=>{let active=true;let timer:ReturnType<typeof setTimeout>;async function poll(){try{const s=await invoke<Snapshot|null>('snapshot');if(active&&s){setSnap(s);setMonitorError('');setHistory(h=>({cpu:[...h.cpu,s.cpu].slice(-60),ram:[...h.ram,ratio(s.memoryUsed,s.memoryTotal)].slice(-60)}));}}catch(e){if(active)setMonitorError(err(e));}finally{if(active)timer=setTimeout(poll,2500);}}void poll();return()=>{active=false;clearTimeout(timer);};},[]);
  const items=useMemo(()=>report?.items??[],[report]),cleanable=useMemo(()=>items.filter(i=>i.cleanable),[items]),selected=useMemo(()=>eligibleSelection(items,selection),[items,selection]),selectedBytes=sum(selected),disk=snap?.disks.find(d=>d.mount==='/System/Volumes/Data')??snap?.disks.find(d=>d.mount==='/')??snap?.disks[0];
  const devTools=useMemo(()=>report?.devTools??[],[report]);
  const devIds=useMemo(()=>new Set(devTools.map(t=>t.id)),[devTools]);

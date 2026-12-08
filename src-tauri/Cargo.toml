@@ -6,7 +6,7 @@ rust-version="1.92"
 [build-dependencies]
 tauri-build={version="2",features=[]}
 [dependencies]
-tauri={version="2",features=[]}
+tauri={version="2",features=["tray-icon"]}
 serde={version="1",features=["derive"]}
 sysinfo="0.33.1"
 walkdir="2"
