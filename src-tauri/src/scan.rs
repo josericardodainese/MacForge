@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},sync::Mutex,time::{SystemTime,Duration,UNIX_EPOCH},os::unix::fs::MetadataExt};
+use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{SystemTime,Duration,UNIX_EPOCH},os::unix::fs::MetadataExt};
 use tauri::{AppHandle,Manager};
 use walkdir::WalkDir;
 const OLD:Duration=Duration::from_secs(14*24*3600);
@@ -16,8 +16,27 @@ pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,elapsed_ms:u128,d
 pub struct TrashReport {moved:Vec<String>,failed:Vec<Failure>,bytes:u64,blocked:Vec<String>,check_error:Option<String>}
 #[derive(Serialize)]
 struct Failure {id:String,error:String}
-pub struct Engine {home:PathBuf,candidates:Mutex<HashMap<String,Candidate>>,operation:Mutex<()>}
-impl Engine {pub fn new(home:PathBuf)->Self{Self{home,candidates:Mutex::new(HashMap::new()),operation:Mutex::new(())}}}
+pub struct Engine {home:PathBuf,candidates:Mutex<HashMap<String,Candidate>>,operation:Mutex<()>,active_scan:Mutex<Option<ScanJob>>}
+impl Engine {pub fn new(home:PathBuf)->Self{Self{home,candidates:Mutex::new(HashMap::new()),operation:Mutex::new(()),active_scan:Mutex::new(None)}}}
+#[derive(Clone)]
+struct ScanJob{id:String,cancelled:Arc<AtomicBool>}
+impl ScanJob{fn cancelled(&self)->bool{self.cancelled.load(Ordering::Acquire)}}
+impl Engine{
+ fn begin_scan(&self,id:String)->Result<ScanJob,String>{
+  let mut active=self.active_scan.lock().map_err(|_|"Controle da análise indisponível")?;
+  if active.is_some(){return Err("Uma análise já está em andamento".into());}
+  let job=ScanJob{id,cancelled:Arc::new(AtomicBool::new(false))};*active=Some(job.clone());Ok(job)
+ }
+ fn cancel(&self,id:&str)->Result<bool,String>{
+  let active=self.active_scan.lock().map_err(|_|"Controle da análise indisponível")?;
+  if let Some(job)=active.as_ref().filter(|j|j.id==id){job.cancelled.store(true,Ordering::Release);Ok(true)}else{Ok(false)}
+ }
+ fn finish_scan(&self,id:&str){
+  if let Ok(mut active)=self.active_scan.lock(){if active.as_ref().is_some_and(|j|j.id==id){*active=None;}}
+ }
+}
+struct ScanLease<'a>{engine:&'a Engine,id:&'a str}
+impl Drop for ScanLease<'_>{fn drop(&mut self){self.engine.finish_scan(self.id);}}
 fn old(m:&fs::Metadata)->bool{m.modified().ok().and_then(|t|SystemTime::now().duration_since(t).ok()).is_some_and(|age|age>=OLD)}
 fn regular(path:&Path,root:&Path)->Result<fs::Metadata,String>{
  if !path.starts_with(root)||path==root{return Err("Fora da pasta autorizada".into())}
@@ -40,19 +59,31 @@ fn candidate(path:PathBuf,root:&Path,category:&str,m:&fs::Metadata,cleanable:boo
 fn roots(home:&Path)->Vec<(PathBuf,&'static str,bool)>{
  [("Library/Caches","cache",true),("Library/Logs","logs",true),("Downloads","large",false),("Desktop","large",false),("Documents","large",false)].into_iter().map(|(p,c,b)|(home.join(p),c,b)).collect()
 }
-fn scan(engine:&Engine)->Result<Report,String>{
- let _operation=engine.operation.lock().map_err(|e|e.to_string())?;
+fn scan(engine:&Engine,job:&ScanJob)->Result<Option<Report>,String>{
+ let _lease=ScanLease{engine,id:&job.id};
+ if job.cancelled(){return Ok(None);}
+ let _operation=engine.operation.try_lock().map_err(|_|"Outra operação está em andamento")?;
+ if job.cancelled(){return Ok(None);}
  let start=std::time::Instant::now();let mut visited=0;let mut skipped=0;let mut result=Vec::new();
  let dev_tools=crate::development::discover(&engine.home);
+ if job.cancelled(){return Ok(None);}
  let dev_roots:HashSet<PathBuf>=dev_tools.iter().flat_map(|t|t.roots.iter().cloned()).collect();
  let mut scan_roots=roots(&engine.home);
  for t in &dev_tools {for path in &t.roots {scan_roots.push((path.clone(),t.id,false));}}
  for (root,category,cleanable) in scan_roots{
+  if job.cancelled(){return Ok(None);}
   match root.try_exists(){Ok(true)=>{},Ok(false)=>continue,Err(_)=>{skipped+=1;continue}}
   if root.canonicalize().ok().as_ref()!=Some(&root){skipped+=1;continue}
-  for entry in WalkDir::new(&root).follow_links(false).same_file_system(true).into_iter().filter_entry(|e| e.depth()==0||!dev_roots.contains(e.path()) && !e.file_type().is_symlink() && !e.file_name().to_string_lossy().ends_with(".app") && !e.file_name().to_string_lossy().ends_with(".photoslibrary") && e.file_name()!=".git"){
+  let mut walker=WalkDir::new(&root).follow_links(false).same_file_system(true).into_iter();
+  loop{
+   if job.cancelled(){return Ok(None);}
+   let Some(entry)=walker.next() else{break};
+   let e=match entry{Ok(e)=>e,Err(_)=>{visited+=1;skipped+=1;continue}};
+   if e.depth()!=0&&(dev_roots.contains(e.path())||e.file_type().is_symlink()||e.file_name().to_string_lossy().ends_with(".app")||e.file_name().to_string_lossy().ends_with(".photoslibrary")||e.file_name()==".git"){
+    if e.file_type().is_dir(){walker.skip_current_dir();}
+    continue;
+   }
    visited+=1;
-   let e=match entry{Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
    if !e.file_type().is_file(){continue}
    let m=match e.metadata(){Ok(m)=>m,Err(_)=>{skipped+=1;continue}};
    if m.len()==0 || m.nlink()!=1{continue}
@@ -63,10 +94,12 @@ fn scan(engine:&Engine)->Result<Report,String>{
  }
  // Installed bundles and launch agents are inventory only. No recursive deletion.
  for (root,category) in [(PathBuf::from("/Applications"),"app"),(engine.home.join("Applications"),"app"),(engine.home.join("Library/LaunchAgents"),"startup"),(PathBuf::from("/Library/LaunchAgents"),"startup"),(PathBuf::from("/Library/LaunchDaemons"),"startup")]{
+  if job.cancelled(){return Ok(None);}
   match root.try_exists(){Ok(true)=>{},Ok(false)=>continue,Err(_)=>{skipped+=1;continue}}
   if root.canonicalize().ok().as_ref()!=Some(&root){skipped+=1;continue}
   let entries=match fs::read_dir(&root){Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
   for entry in entries{
+   if job.cancelled(){return Ok(None);}
    visited+=1;
    let e=match entry{Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
    let p=e.path();let ext=p.extension().and_then(|s|s.to_str()).unwrap_or("");
@@ -74,15 +107,32 @@ fn scan(engine:&Engine)->Result<Report,String>{
    match fs::symlink_metadata(&p){Ok(m) if !m.file_type().is_symlink()=>{let mut c=candidate(p,&root,category,&m,false);c.item.bytes=0;result.push(c);},Ok(_)=>{},Err(_)=>{skipped+=1;}}
   }
  }
- result.sort_by(|a,b|b.item.bytes.cmp(&a.item.bytes));
- let items=result.iter().map(|c|c.item.clone()).collect();
- *engine.candidates.lock().map_err(|e|e.to_string())?=result.into_iter().map(|c|(c.item.id.clone(),c)).collect();
- Ok(Report{items,visited,skipped,elapsed_ms:start.elapsed().as_millis(),dev_tools})
+ if job.cancelled(){return Ok(None);}
+ result.sort_unstable_by(|a,b|b.item.bytes.cmp(&a.item.bytes));
+ if job.cancelled(){return Ok(None);}
+ let mut items=Vec::with_capacity(result.len());
+ let mut next=HashMap::with_capacity(result.len());
+ for c in result{
+  if job.cancelled(){return Ok(None);}
+  items.push(c.item.clone());next.insert(c.item.id.clone(),c);
+ }
+ // Cancellation and publication are mutually exclusive.
+ let mut active=engine.active_scan.lock().map_err(|_|"Controle da análise indisponível")?;
+ if job.cancelled(){return Ok(None);}
+ let previous=std::mem::replace(&mut *engine.candidates.lock().map_err(|e|e.to_string())?,next);
+ *active=None;drop(active);drop(previous);
+ Ok(Some(Report{items,visited,skipped,elapsed_ms:start.elapsed().as_millis(),dev_tools}))
 }
 #[tauri::command]
-pub async fn scan_mac(app:AppHandle)->Result<Report,String>{
- tauri::async_runtime::spawn_blocking(move||scan(&app.state::<Engine>())).await.map_err(|e|e.to_string())?
+pub async fn scan_mac(app:AppHandle,scan_id:String)->Result<Option<Report>,String>{
+ let job=app.state::<Engine>().begin_scan(scan_id.clone())?;
+ let handle=app.clone();
+ let result=tauri::async_runtime::spawn_blocking(move||scan(&handle.state::<Engine>(),&job)).await;
+ app.state::<Engine>().finish_scan(&scan_id);
+ result.map_err(|e|e.to_string())?
 }
+#[tauri::command]
+pub fn cancel_scan(app:AppHandle,scan_id:String)->Result<bool,String>{app.state::<Engine>().cancel(&scan_id)}
 #[tauri::command]
 pub async fn trash_selected(app:AppHandle,ids:Vec<String>)->Result<TrashReport,String>{
  tauri::async_runtime::spawn_blocking(move||{
@@ -130,8 +180,21 @@ mod tests{
   let mut folder=home.join("Library/Developer/Xcode/DerivedData");
   for _ in 0..25{folder.push("nested");}
   fs::create_dir_all(&folder).unwrap();fs::write(folder.join("artifact"),b"test").unwrap();
-  let report=scan(&Engine::new(home)).unwrap();
+  let engine=Engine::new(home);let job=engine.begin_scan("deep".into()).unwrap();let report=scan(&engine,&job).unwrap().unwrap();
   assert!(report.items.iter().any(|i|i.name=="artifact" && i.category=="xcode"));
+ }
+ #[test]fn cancelled_scan_preserves_previous_candidates(){
+  let d=tempfile::tempdir().unwrap();let home=d.path().canonicalize().unwrap();
+  let folder=home.join("Library/Developer/Xcode/DerivedData");fs::create_dir_all(&folder).unwrap();fs::write(folder.join("artifact"),b"test").unwrap();
+  let engine=Engine::new(home);let first=engine.begin_scan("first".into()).unwrap();
+  let report=scan(&engine,&first).unwrap().unwrap();
+  let id=report.items.iter().find(|i|i.name=="artifact").unwrap().id.clone();
+  let second=engine.begin_scan("second".into()).unwrap();
+  assert!(engine.begin_scan("duplicate".into()).is_err());
+  assert!(!engine.cancel("first").unwrap());assert!(engine.cancel("second").unwrap());
+  assert!(scan(&engine,&second).unwrap().is_none());
+  assert!(engine.candidates.lock().unwrap().contains_key(&id));
+  assert!(!engine.cancel("second").unwrap());assert!(engine.begin_scan("third".into()).is_ok());
  }
  #[test]fn rejects_symlink_and_outside(){
   let d=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();let file=root.join("file");fs::write(&file,b"test").unwrap();

@@ -41,3 +41,6 @@ O botão Buscar modelos consulta a API autenticada do provider escolhido: OpenAI
 
 ### Conexão em redes corporativas
 Requisições HTTPS remotas respeitam a configuração de proxy do sistema e do ambiente, com certificados do sistema, validação TLS e redirecionamentos desabilitados. Ollama e LiteLLM em loopback não utilizam proxy. Use somente o valor real da chave, sem prefixo Bearer nem expressão de ambiente. A lista LiteLLM exclui modelos com modo explicitamente diferente de chat ou max_output_tokens igual a zero; aliases sem esses metadados continuam visíveis para compatibilidade. Erros HTTP não exibem corpo de resposta ou credenciais. A integração deve respeitar as permissões e políticas do gateway.
+
+## Cancelar Smart Scan
+O botão Cancelar análise solicita cancelamento cooperativo ao Rust, com identificador exclusivo da execução. O motor verifica a solicitação entre entradas de diretório, etapas de inventário e preparação dos resultados; uma chamada de I/O ou ordenação em andamento precisa terminar antes de parar. A navegação só é liberada após a resposta final. Cancelar descarta os resultados parciais e preserva o último inventário concluído (se existir); não altera arquivos e não retoma automaticamente. Uma solicitação tardia não desfaz uma análise já publicada.
