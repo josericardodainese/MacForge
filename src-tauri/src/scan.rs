@@ -5,7 +5,7 @@ use walkdir::WalkDir;
 const OLD:Duration=Duration::from_secs(14*24*3600);
 #[derive(Clone,Debug,Serialize)]
 #[serde(rename_all="camelCase")]
-struct Item {id:String,name:String,path:String,category:String,bytes:u64,modified:u64,cleanable:bool}
+struct Item {id:String,name:String,path:String,root:String,category:String,bytes:u64,modified:u64,cleanable:bool}
 #[derive(Clone,Debug)]
 struct Candidate {item:Item,path:PathBuf,root:PathBuf,dev:u64,ino:u64,mtime:i64,mtime_nsec:i64,ctime:i64,ctime_nsec:i64}
 #[derive(Serialize)]
@@ -34,7 +34,7 @@ fn eligible(c:&Candidate)->Result<(),String>{
 }
 fn candidate(path:PathBuf,root:&Path,category:&str,m:&fs::Metadata,cleanable:bool)->Candidate{
  let modified=m.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|t|t.as_secs()).unwrap_or(0);
- let item=Item{id:uuid::Uuid::new_v4().to_string(),name:path.file_name().unwrap_or_default().to_string_lossy().into_owned(),path:path.display().to_string(),category:category.into(),bytes:m.len(),modified,cleanable};
+ let item=Item{id:uuid::Uuid::new_v4().to_string(),name:path.file_name().unwrap_or_default().to_string_lossy().into_owned(),path:path.display().to_string(),root:root.display().to_string(),category:category.into(),bytes:m.len(),modified,cleanable};
  Candidate{item,path,root:root.into(),dev:m.dev(),ino:m.ino(),mtime:m.mtime(),mtime_nsec:m.mtime_nsec(),ctime:m.ctime(),ctime_nsec:m.ctime_nsec()}
 }
 fn roots(home:&Path)->Vec<(PathBuf,&'static str,bool)>{
