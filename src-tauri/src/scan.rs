@@ -3,7 +3,7 @@ use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},sync::Mutex,tim
 use tauri::{AppHandle,Manager};
 use walkdir::WalkDir;
 const LIMIT:usize=100_000;
-const MAX_RESULTS:usize=10_000;
+const MAX_RESULTS:usize=10_000; // Per root, so one category cannot starve the others.
 const OLD:Duration=Duration::from_secs(14*24*3600);
 #[derive(Clone,Debug,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -45,12 +45,13 @@ fn roots(home:&Path)->Vec<(PathBuf,&'static str,bool)>{
 fn scan(engine:&Engine)->Result<Report,String>{
  let _operation=engine.operation.lock().map_err(|e|e.to_string())?;
  let start=std::time::Instant::now();let mut visited=0;let mut skipped=0;let mut truncated=false;let mut result=Vec::new();
- 'roots:for (root,category,cleanable) in roots(&engine.home){
+ for (root,category,cleanable) in roots(&engine.home){
+  let mut root_visited=0;let root_start=result.len();
   if !root.exists(){continue}
   if root.canonicalize().ok().as_ref()!=Some(&root){skipped+=1;continue}
   for entry in WalkDir::new(&root).follow_links(false).same_file_system(true).max_depth(20).into_iter().filter_entry(|e| e.depth()==0||!e.file_type().is_symlink() && !e.file_name().to_string_lossy().ends_with(".app") && !e.file_name().to_string_lossy().ends_with(".photoslibrary") && e.file_name()!=".git"){
-   if visited>=LIMIT||result.len()>=MAX_RESULTS{truncated=true;break 'roots}
-   visited+=1;
+   if root_visited>=LIMIT||result.len()-root_start>=MAX_RESULTS{truncated=true;break}
+   visited+=1;root_visited+=1;
    let e=match entry{Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
    if !e.file_type().is_file(){continue}
    let m=match e.metadata(){Ok(m)=>m,Err(_)=>{skipped+=1;continue}};
