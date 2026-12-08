@@ -11,3 +11,5 @@ td:has(.file){width:100%;white-space:normal;min-width:0}.file{align-items:flex-s
 .nav{white-space:normal;text-align:left;line-height:1.35}.sidecard small,.groupcard small,.heading p{line-height:1.45}.panel header{flex-wrap:wrap}.brand small{line-height:1.4}.storage-note{line-height:1.5}.file small,.storage-open small{line-height:1.5}.selectionbar{flex-wrap:wrap}.ai-modal>.modalactions{flex-wrap:wrap}footer{gap:12px;flex-wrap:wrap}
 
 .dev-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:18px 0 12px}.dev-tools .groupcard small+small{color:var(--accent);font-size:.82em}.nav:disabled{opacity:.43;cursor:wait}.nav:disabled:hover{background:transparent}.nav.active:disabled{background:#203f56}.dev-tools .groupcard{min-height:85px}
+
+.model-input{display:flex;gap:8px;align-items:center}.model-input input{flex:1;min-width:0}.model-input button{flex:none}.ai-label select{max-width:100%}
