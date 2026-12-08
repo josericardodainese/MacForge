@@ -8,7 +8,7 @@ const i=y*(size*4+1)+1+x*4, a=Math.max(Math.abs(x-512)-340,0), b=Math.max(Math.a
 if(a*a+b*b>130*130)continue;
 let c=[24+Math.floor(y/48),33+Math.floor(x/35),57+Math.floor(x/22)];
 const bars=[[260,440,90,280],[420,320,90,400],[580,230,90,490],[740,370,70,350]];
-if(bars.some(([bx,by,w,h])=>x>=bx&&x<bx+w&&y>=by&&y<by+h))c=[154,118,255];
+if(bars.some(([bx,by,w,h])=>x>=bx&&x<bx+w&&y>=by&&y<by+h))c=[142,211,255];
 pixels.set([...c,255],i);
 }
 const hdr=Buffer.alloc(13);hdr.writeUInt32BE(size,0);hdr.writeUInt32BE(size,4);hdr[8]=8;hdr[9]=6;

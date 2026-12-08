@@ -2,8 +2,6 @@ use serde::Serialize;
 use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},sync::Mutex,time::{SystemTime,Duration,UNIX_EPOCH},os::unix::fs::MetadataExt};
 use tauri::{AppHandle,Manager};
 use walkdir::WalkDir;
-const LIMIT:usize=100_000;
-const MAX_RESULTS:usize=10_000; // Per root, so one category cannot starve the others.
 const OLD:Duration=Duration::from_secs(14*24*3600);
 #[derive(Clone,Debug,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -12,7 +10,7 @@ struct Item {id:String,name:String,path:String,category:String,bytes:u64,modifie
 struct Candidate {item:Item,path:PathBuf,root:PathBuf,dev:u64,ino:u64,mtime:i64,mtime_nsec:i64,ctime:i64,ctime_nsec:i64}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,truncated:bool,elapsed_ms:u128}
+pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,elapsed_ms:u128}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct TrashReport {moved:Vec<String>,failed:Vec<Failure>,bytes:u64}
@@ -44,14 +42,12 @@ fn roots(home:&Path)->Vec<(PathBuf,&'static str,bool)>{
 }
 fn scan(engine:&Engine)->Result<Report,String>{
  let _operation=engine.operation.lock().map_err(|e|e.to_string())?;
- let start=std::time::Instant::now();let mut visited=0;let mut skipped=0;let mut truncated=false;let mut result=Vec::new();
+ let start=std::time::Instant::now();let mut visited=0;let mut skipped=0;let mut result=Vec::new();
  for (root,category,cleanable) in roots(&engine.home){
-  let mut root_visited=0;let root_start=result.len();
-  if !root.exists(){continue}
+  match root.try_exists(){Ok(true)=>{},Ok(false)=>continue,Err(_)=>{skipped+=1;continue}}
   if root.canonicalize().ok().as_ref()!=Some(&root){skipped+=1;continue}
-  for entry in WalkDir::new(&root).follow_links(false).same_file_system(true).max_depth(20).into_iter().filter_entry(|e| e.depth()==0||!e.file_type().is_symlink() && !e.file_name().to_string_lossy().ends_with(".app") && !e.file_name().to_string_lossy().ends_with(".photoslibrary") && e.file_name()!=".git"){
-   if root_visited>=LIMIT||result.len()-root_start>=MAX_RESULTS{truncated=true;break}
-   visited+=1;root_visited+=1;
+  for entry in WalkDir::new(&root).follow_links(false).same_file_system(true).into_iter().filter_entry(|e| e.depth()==0||!e.file_type().is_symlink() && !e.file_name().to_string_lossy().ends_with(".app") && !e.file_name().to_string_lossy().ends_with(".photoslibrary") && e.file_name()!=".git"){
+   visited+=1;
    let e=match entry{Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
    if !e.file_type().is_file(){continue}
    let m=match e.metadata(){Ok(m)=>m,Err(_)=>{skipped+=1;continue}};
@@ -63,19 +59,21 @@ fn scan(engine:&Engine)->Result<Report,String>{
  }
  // Installed bundles and launch agents are inventory only. No recursive deletion.
  for (root,category) in [(PathBuf::from("/Applications"),"app"),(engine.home.join("Applications"),"app"),(engine.home.join("Library/LaunchAgents"),"startup"),(PathBuf::from("/Library/LaunchAgents"),"startup"),(PathBuf::from("/Library/LaunchDaemons"),"startup")]{
-  if !root.exists(){continue}
+  match root.try_exists(){Ok(true)=>{},Ok(false)=>continue,Err(_)=>{skipped+=1;continue}}
   if root.canonicalize().ok().as_ref()!=Some(&root){skipped+=1;continue}
   let entries=match fs::read_dir(&root){Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
-  for e in entries.flatten().take(1000){
+  for entry in entries{
+   visited+=1;
+   let e=match entry{Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
    let p=e.path();let ext=p.extension().and_then(|s|s.to_str()).unwrap_or("");
    if (category=="app"&&ext!="app")||(category=="startup"&&ext!="plist"){continue}
-   if let Ok(m)=fs::symlink_metadata(&p){if !m.file_type().is_symlink(){let mut c=candidate(p,&root,category,&m,false);c.item.bytes=0;result.push(c);}}
+   match fs::symlink_metadata(&p){Ok(m) if !m.file_type().is_symlink()=>{let mut c=candidate(p,&root,category,&m,false);c.item.bytes=0;result.push(c);},Ok(_)=>{},Err(_)=>{skipped+=1;}}
   }
  }
  result.sort_by(|a,b|b.item.bytes.cmp(&a.item.bytes));
  let items=result.iter().map(|c|c.item.clone()).collect();
  *engine.candidates.lock().map_err(|e|e.to_string())?=result.into_iter().map(|c|(c.item.id.clone(),c)).collect();
- Ok(Report{items,visited,skipped,truncated,elapsed_ms:start.elapsed().as_millis()})
+ Ok(Report{items,visited,skipped,elapsed_ms:start.elapsed().as_millis()})
 }
 #[tauri::command]
 pub async fn scan_mac(app:AppHandle)->Result<Report,String>{
@@ -106,6 +104,14 @@ pub async fn reveal_item(app:AppHandle,id:String)->Result<(),String>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn scan_reaches_deep_files(){
+  let d=tempfile::tempdir().unwrap();let home=d.path().canonicalize().unwrap();
+  let mut folder=home.join("Library/Developer/Xcode/DerivedData");
+  for _ in 0..25{folder.push("nested");}
+  fs::create_dir_all(&folder).unwrap();fs::write(folder.join("artifact"),b"test").unwrap();
+  let report=scan(&Engine::new(home)).unwrap();
+  assert!(report.items.iter().any(|i|i.name=="artifact" && i.category=="xcode"));
+ }
  #[test]fn rejects_symlink_and_outside(){
   let d=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();let file=root.join("file");fs::write(&file,b"test").unwrap();
   assert!(regular(&file,&root).is_ok());let link=root.join("link");std::os::unix::fs::symlink(&file,&link).unwrap();assert!(regular(&link,&root).is_err());assert!(regular(&root,&root).is_err());
