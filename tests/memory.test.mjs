@@ -1,0 +1,5 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {alertDecision} from '../src/memory-logic.mjs';
+const initial={level:'unknown',since:0,last:null,notified:null};
+test('warning requires sustained pressure and does not spam',()=>{let a=alertDecision(initial,'warning',0);assert.equal(a.notify,false);a=alertDecision(a.state,'warning',29999);assert.equal(a.notify,false);a=alertDecision(a.state,'warning',30000);assert.equal(a.notify,true);assert.equal(alertDecision(a.state,'warning',31000).notify,false);});
+test('critical escalation alerts promptly after sustained critical pressure',()=>{let a=alertDecision(initial,'warning',0);a=alertDecision(a.state,'warning',30000);a=alertDecision(a.state,'critical',32000);assert.equal(a.notify,false);a=alertDecision(a.state,'critical',37000);assert.equal(a.notify,true);assert.equal(alertDecision(a.state,'critical',38000).notify,false);});
+test('unknown is never treated as critical',()=>assert.equal(alertDecision(initial,'unknown',100000).notify,false));
