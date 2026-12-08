@@ -1,6 +1,6 @@
 //! Read-only detection of related applications and open files.
 //! No termination, signals, AppleScript or privileged execution.
-use std::{collections::{BTreeSet,HashMap},path::{Path,PathBuf},process::{Command,Stdio}};
+use std::{collections::{BTreeSet,HashMap},path::PathBuf,process::{Command,Stdio}};
 use sysinfo::System;
 pub struct Target {pub path:PathBuf,pub root:PathBuf}
 #[derive(Debug)]
