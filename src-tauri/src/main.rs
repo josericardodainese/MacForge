@@ -41,7 +41,7 @@ fn main(){
     if let Err(error)=window.hide(){eprintln!("MacForge close-to-tray: {error}");}
    }
   }
- }).invoke_handler(tauri::generate_handler![scan::scan_mac,scan::cancel_scan,scan::trash_selected,scan::reveal_item,system::snapshot,system::set_memory_alerts,ai::ai_list_models,ai::ai_settings,ai::ai_save,ai::ai_remove,ai::ai_test,ai::ai_preview,ai::ai_analyze]).build(tauri::generate_context!()).expect("MacForge failed");
+ }).invoke_handler(tauri::generate_handler![scan::scan_mac,scan::cancel_scan,scan::optimize_memory,scan::trash_selected,scan::reveal_item,system::snapshot,system::set_memory_alerts,ai::ai_list_models,ai::ai_settings,ai::ai_save,ai::ai_remove,ai::ai_test,ai::ai_preview,ai::ai_analyze]).build(tauri::generate_context!()).expect("MacForge failed");
  app.run(|app,event|match event{
   #[cfg(target_os="macos")]
   RunEvent::Reopen{has_visible_windows:false,..}=>show_main(app),

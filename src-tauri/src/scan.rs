@@ -1,13 +1,48 @@
 use serde::Serialize;
-use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{SystemTime,Duration,UNIX_EPOCH},os::unix::fs::MetadataExt};
+use std::{collections::HashSet,fs,path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{SystemTime,Duration,UNIX_EPOCH},os::unix::{fs::MetadataExt,ffi::{OsStrExt,OsStringExt}}};
 use tauri::{AppHandle,Manager};
 use walkdir::WalkDir;
+use rusqlite::{Connection,OptionalExtension,params};
 const OLD:Duration=Duration::from_secs(14*24*3600);
 #[derive(Clone,Debug,Serialize)]
 #[serde(rename_all="camelCase")]
 struct Item {id:String,name:String,path:String,root:String,category:String,bytes:u64,modified:u64,cleanable:bool}
 #[derive(Clone,Debug)]
 struct Candidate {item:Item,path:PathBuf,root:PathBuf,dev:u64,ino:u64,mtime:i64,mtime_nsec:i64,ctime:i64,ctime_nsec:i64}
+// A private SQLite temporary database keeps candidate metadata off the Rust heap.
+// Preserve raw Unix path bytes so validation never uses a lossy display path.
+struct Inventory {db:Connection}
+fn db_error(_:rusqlite::Error)->String{"Falha no inventário SQLite temporário (verifique o espaço livre em disco)".into()}
+impl Inventory{
+ fn new()->Result<Self,String>{
+  let db=Connection::open("").map_err(db_error)?;
+  db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-4096; PRAGMA mmap_size=0;
+   CREATE TABLE candidates(id TEXT PRIMARY KEY,name TEXT NOT NULL,path_display TEXT NOT NULL,root_display TEXT NOT NULL,category TEXT NOT NULL,bytes INTEGER NOT NULL,modified INTEGER NOT NULL,cleanable INTEGER NOT NULL,path_raw BLOB NOT NULL,root_raw BLOB NOT NULL,dev INTEGER NOT NULL,ino INTEGER NOT NULL,mtime INTEGER NOT NULL,mtime_nsec INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_nsec INTEGER NOT NULL);").map_err(db_error)?;
+  Ok(Self{db})
+ }
+ fn insert(&self,c:&Candidate)->Result<(),String>{
+  self.db.prepare_cached("INSERT INTO candidates VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)").map_err(db_error)?.execute(params![c.item.id,c.item.name,c.item.path,c.item.root,c.item.category,c.item.bytes as i64,c.item.modified as i64,c.item.cleanable,c.path.as_os_str().as_bytes(),c.root.as_os_str().as_bytes(),c.dev as i64,c.ino as i64,c.mtime,c.mtime_nsec,c.ctime,c.ctime_nsec]).map_err(db_error)?;
+  Ok(())
+ }
+ fn decode(row:&rusqlite::Row<'_>)->rusqlite::Result<Candidate>{
+  let item=Item{id:row.get(0)?,name:row.get(1)?,path:row.get(2)?,root:row.get(3)?,category:row.get(4)?,bytes:row.get::<_,i64>(5)? as u64,modified:row.get::<_,i64>(6)? as u64,cleanable:row.get(7)?};
+  Ok(Candidate{item,path:PathBuf::from(std::ffi::OsString::from_vec(row.get(8)?)),root:PathBuf::from(std::ffi::OsString::from_vec(row.get(9)?)),dev:row.get::<_,i64>(10)? as u64,ino:row.get::<_,i64>(11)? as u64,mtime:row.get(12)?,mtime_nsec:row.get(13)?,ctime:row.get(14)?,ctime_nsec:row.get(15)?})
+ }
+ fn get(&self,id:&str)->Result<Option<Candidate>,String>{
+  self.db.prepare_cached("SELECT * FROM candidates WHERE id=?1").map_err(db_error)?.query_row([id],Self::decode).optional().map_err(db_error)
+ }
+ fn remove(&self,id:&str)->Result<(),String>{
+  self.db.execute("DELETE FROM candidates WHERE id=?1",[id]).map_err(db_error)?;Ok(())
+ }
+ fn count(&self)->Result<u64,String>{self.db.query_row("SELECT count(*) FROM candidates",[],|r|r.get(0)).map_err(db_error)}
+ fn for_each(&self,mut visit:impl FnMut(Candidate))->Result<(),String>{
+  let mut stmt=self.db.prepare("SELECT * FROM candidates").map_err(db_error)?;
+  let mut rows=stmt.query([]).map_err(db_error)?;
+  while let Some(row)=rows.next().map_err(db_error)?{visit(Self::decode(row).map_err(db_error)?);}
+  Ok(())
+ }
+ fn shrink(&self){let _=self.db.execute_batch("PRAGMA shrink_memory;");}
+}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,elapsed_ms:u128,dev_tools:Vec<crate::development::Tool>}
@@ -16,8 +51,8 @@ pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,elapsed_ms:u128,d
 pub struct TrashReport {moved:Vec<String>,failed:Vec<Failure>,bytes:u64,blocked:Vec<String>,check_error:Option<String>}
 #[derive(Serialize)]
 struct Failure {id:String,error:String}
-pub struct Engine {home:PathBuf,candidates:Mutex<HashMap<String,Candidate>>,operation:Mutex<()>,active_scan:Mutex<Option<ScanJob>>}
-impl Engine {pub fn new(home:PathBuf)->Self{Self{home,candidates:Mutex::new(HashMap::new()),operation:Mutex::new(()),active_scan:Mutex::new(None)}}}
+pub struct Engine {home:PathBuf,candidates:Mutex<Option<Inventory>>,operation:Mutex<()>,active_scan:Mutex<Option<ScanJob>>}
+impl Engine {pub fn new(home:PathBuf)->Self{Self{home,candidates:Mutex::new(None),operation:Mutex::new(()),active_scan:Mutex::new(None)}}}
 #[derive(Clone)]
 struct ScanJob{id:String,cancelled:Arc<AtomicBool>}
 impl ScanJob{fn cancelled(&self)->bool{self.cancelled.load(Ordering::Acquire)}}
@@ -64,7 +99,8 @@ fn scan(engine:&Engine,job:&ScanJob)->Result<Option<Report>,String>{
  if job.cancelled(){return Ok(None);}
  let _operation=engine.operation.try_lock().map_err(|_|"Outra operação está em andamento")?;
  if job.cancelled(){return Ok(None);}
- let start=std::time::Instant::now();let mut visited=0;let mut skipped=0;let mut result=Vec::new();
+ let start=std::time::Instant::now();let mut visited=0;let mut skipped=0;let mut items=Vec::new();
+ let next=Inventory::new()?;next.db.execute_batch("BEGIN").map_err(db_error)?;
  let dev_tools=crate::development::discover(&engine.home);
  if job.cancelled(){return Ok(None);}
  let dev_roots:HashSet<PathBuf>=dev_tools.iter().flat_map(|t|t.roots.iter().cloned()).collect();
@@ -89,7 +125,7 @@ fn scan(engine:&Engine,job:&ScanJob)->Result<Option<Report>,String>{
    if m.len()==0 || m.nlink()!=1{continue}
    if cleanable && !old(&m){continue}
    if category=="large" && m.len()<100*1024*1024{continue}
-   result.push(candidate(e.into_path(),&root,category,&m,cleanable));
+   let c=candidate(e.into_path(),&root,category,&m,cleanable);next.insert(&c)?;items.push(c.item);
   }
  }
  // Installed bundles and launch agents are inventory only. No recursive deletion.
@@ -104,22 +140,18 @@ fn scan(engine:&Engine,job:&ScanJob)->Result<Option<Report>,String>{
    let e=match entry{Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
    let p=e.path();let ext=p.extension().and_then(|s|s.to_str()).unwrap_or("");
    if (category=="app"&&ext!="app")||(category=="startup"&&ext!="plist"){continue}
-   match fs::symlink_metadata(&p){Ok(m) if !m.file_type().is_symlink()=>{let mut c=candidate(p,&root,category,&m,false);c.item.bytes=0;result.push(c);},Ok(_)=>{},Err(_)=>{skipped+=1;}}
+   match fs::symlink_metadata(&p){Ok(m) if !m.file_type().is_symlink()=>{let mut c=candidate(p,&root,category,&m,false);c.item.bytes=0;next.insert(&c)?;items.push(c.item);},Ok(_)=>{},Err(_)=>{skipped+=1;}}
   }
  }
  if job.cancelled(){return Ok(None);}
- result.sort_unstable_by(|a,b|b.item.bytes.cmp(&a.item.bytes));
+ items.sort_unstable_by(|a,b|b.bytes.cmp(&a.bytes));
  if job.cancelled(){return Ok(None);}
- let mut items=Vec::with_capacity(result.len());
- let mut next=HashMap::with_capacity(result.len());
- for c in result{
-  if job.cancelled(){return Ok(None);}
-  items.push(c.item.clone());next.insert(c.item.id.clone(),c);
- }
+ next.db.execute_batch("COMMIT").map_err(db_error)?;
+ next.shrink();
  // Cancellation and publication are mutually exclusive.
  let mut active=engine.active_scan.lock().map_err(|_|"Controle da análise indisponível")?;
  if job.cancelled(){return Ok(None);}
- let previous=std::mem::replace(&mut *engine.candidates.lock().map_err(|e|e.to_string())?,next);
+ let previous=std::mem::replace(&mut *engine.candidates.lock().map_err(|e|e.to_string())?,Some(next));
  *active=None;drop(active);drop(previous);
  Ok(Some(Report{items,visited,skipped,elapsed_ms:start.elapsed().as_millis(),dev_tools}))
 }
@@ -131,6 +163,31 @@ pub async fn scan_mac(app:AppHandle,scan_id:String)->Result<Option<Report>,Strin
  app.state::<Engine>().finish_scan(&scan_id);
  result.map_err(|e|e.to_string())?
 }
+impl Engine{
+ pub fn trim_cache(&self){
+  if let Ok(db)=self.candidates.try_lock(){if let Some(db)=db.as_ref(){db.shrink();}}
+ }
+ fn discard_inventory(&self)->Result<u64,String>{
+  let _operation=self.operation.try_lock().map_err(|_|"Outra operação está em andamento")?;
+  let active=self.active_scan.lock().map_err(|_|"Controle de análise indisponível")?;
+  if active.is_some(){return Err("Finalize ou cancele a análise primeiro".into());}
+  let mut current=self.candidates.lock().map_err(|_|"Inventário indisponível")?;
+  let count=current.as_ref().map(Inventory::count).transpose()?.unwrap_or(0);
+  let previous=current.take();drop(current);drop(active);drop(previous);
+  Ok(count)
+ }
+}
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct Optimization{discarded_items:u64,allocator_released_bytes:u64}
+#[tauri::command]
+pub async fn optimize_memory(app:AppHandle)->Result<Optimization,String>{
+ tauri::async_runtime::spawn_blocking(move||{
+  let discarded_items=app.state::<Engine>().discard_inventory()?;
+  let allocator_released_bytes=crate::system::relieve_own_allocator();
+  Ok(Optimization{discarded_items,allocator_released_bytes})
+ }).await.map_err(|e|e.to_string())?
+}
 #[tauri::command]
 pub fn cancel_scan(app:AppHandle,scan_id:String)->Result<bool,String>{app.state::<Engine>().cancel(&scan_id)}
 #[tauri::command]
@@ -138,11 +195,12 @@ pub async fn trash_selected(app:AppHandle,ids:Vec<String>)->Result<TrashReport,S
  tauri::async_runtime::spawn_blocking(move||{
   let engine=app.state::<Engine>();let _operation=engine.operation.lock().map_err(|e|e.to_string())?;
   if ids.len()>500{return Err("Selecione até 500 arquivos por operação".into())}
-  let mut map=engine.candidates.lock().map_err(|e|e.to_string())?;
+  let inventory=engine.candidates.lock().map_err(|e|e.to_string())?;
+  let map=inventory.as_ref().ok_or("Faça uma nova análise antes da limpeza")?;
   let mut report=TrashReport{moved:vec![],failed:vec![],bytes:0,blocked:vec![],check_error:None};let mut seen=HashSet::new();
   // Preflight the entire selection before moving any file. Recheck each batch
   // to stop remaining work if an application opens during cleanup.
-  let candidates:Vec<_>=ids.iter().filter_map(|id|map.get(id)).filter(|c|eligible(c).is_ok()).collect();
+  let candidates:Vec<_>=ids.iter().map(|id|map.get(id)).collect::<Result<Vec<_>,_>>()?.into_iter().flatten().filter(|c|eligible(c).is_ok()).collect();
   let targets:Vec<_>=candidates.iter().map(|c|crate::guard::Target{path:c.path.clone(),root:c.root.clone()}).collect();
   drop(candidates);
   match crate::guard::check(&targets){
@@ -153,13 +211,13 @@ pub async fn trash_selected(app:AppHandle,ids:Vec<String>)->Result<TrashReport,S
   let mut since_check=0usize;
   for id in &ids {if !seen.insert(id.clone()){continue}
    if since_check>=25 {
-    let remaining:Vec<_>=ids.iter().filter(|id|!seen.contains(*id)).chain(std::iter::once(id)).filter_map(|id|map.get(id)).filter(|c|eligible(c).is_ok()).map(|c|crate::guard::Target{path:c.path.clone(),root:c.root.clone()}).collect();
+    let remaining:Vec<_>=ids.iter().filter(|id|!seen.contains(*id)).chain(std::iter::once(id)).map(|id|map.get(id)).collect::<Result<Vec<_>,_>>()?.into_iter().flatten().filter(|c|eligible(c).is_ok()).map(|c|crate::guard::Target{path:c.path.clone(),root:c.root.clone()}).collect();
     match crate::guard::check(&remaining){Ok(blocked) if !blocked.is_empty()=>{report.blocked=blocked;break},Err(e)=>{report.check_error=Some(e);break},_=>{}}
     since_check=0;
    }
    since_check+=1;
-   let outcome=match map.get(id){Some(c)=>eligible(c).and_then(|_|trash::delete(&c.path).map_err(|e|e.to_string())).map(|_|c.item.bytes),None=>Err("Item não pertence à análise atual".into())};
-   match outcome{Ok(bytes)=>{report.bytes+=bytes;map.remove(id);report.moved.push(id.clone())},Err(error)=>report.failed.push(Failure{id:id.clone(),error})}
+   let outcome=match map.get(id)?{Some(c)=>eligible(&c).and_then(|_|trash::delete(&c.path).map_err(|e|e.to_string())).map(|_|c.item.bytes),None=>Err("Item não pertence à análise atual".into())};
+   match outcome{Ok(bytes)=>{report.bytes+=bytes;report.moved.push(id.clone());if map.remove(id).is_err(){report.check_error=Some("Não foi possível atualizar o inventário. Faça uma nova análise antes de continuar.".into());break;}},Err(error)=>report.failed.push(Failure{id:id.clone(),error})}
   }
   Ok(report)
  }).await.map_err(|e|e.to_string())?
@@ -167,7 +225,7 @@ pub async fn trash_selected(app:AppHandle,ids:Vec<String>)->Result<TrashReport,S
 #[tauri::command]
 pub async fn reveal_item(app:AppHandle,id:String)->Result<(),String>{
  tauri::async_runtime::spawn_blocking(move||{
-  let engine=app.state::<Engine>();let path=engine.candidates.lock().map_err(|e|e.to_string())?.get(&id).map(|c|c.path.clone()).ok_or("Item desconhecido")?;
+  let engine=app.state::<Engine>();let path={let db=engine.candidates.lock().map_err(|e|e.to_string())?;db.as_ref().ok_or("Faça uma nova análise")?.get(&id)?.map(|c|c.path).ok_or("Item desconhecido")?};
   let output=std::process::Command::new("/usr/bin/open").arg("-R").arg(path).output().map_err(|e|e.to_string())?;
   if output.status.success(){Ok(())}else{Err(String::from_utf8_lossy(&output.stderr).into_owned())}
  }).await.map_err(|e|e.to_string())?
@@ -193,8 +251,16 @@ mod tests{
   assert!(engine.begin_scan("duplicate".into()).is_err());
   assert!(!engine.cancel("first").unwrap());assert!(engine.cancel("second").unwrap());
   assert!(scan(&engine,&second).unwrap().is_none());
-  assert!(engine.candidates.lock().unwrap().contains_key(&id));
+  assert!(engine.candidates.lock().unwrap().as_ref().unwrap().get(&id).unwrap().is_some());
   assert!(!engine.cancel("second").unwrap());assert!(engine.begin_scan("third".into()).is_ok());
+ }
+ #[test]fn inventory_roundtrip_and_discard(){
+  let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let file=root.join(std::ffi::OsString::from_vec(vec![b'x',0xff]));fs::write(&file,b"test").unwrap();
+  let c=candidate(file.clone(),&root,"cache",&fs::metadata(&file).unwrap(),true);
+  let db=Inventory::new().unwrap();db.insert(&c).unwrap();
+  let got=db.get(&c.item.id).unwrap().unwrap();assert_eq!(got.path,file);assert_eq!(got.ino,c.ino);assert_eq!(got.item.bytes,4);
+  let engine=Engine::new(root);*engine.candidates.lock().unwrap()=Some(db);
+  assert_eq!(engine.discard_inventory().unwrap(),1);assert!(engine.candidates.lock().unwrap().is_none());
  }
  #[test]fn rejects_symlink_and_outside(){
   let d=tempfile::tempdir().unwrap();let root=d.path().canonicalize().unwrap();let file=root.join("file");fs::write(&file,b"test").unwrap();
@@ -253,22 +319,23 @@ impl Engine {
   let map=self.candidates.lock().map_err(|_|"Análise indisponível")?;
   let mut paths=std::collections::BTreeSet::new();let mut count=0;
   let mut matched_files=HashSet::new();let mut matched_folders=HashSet::new();
-  for c in map.values(){
+  let map=map.as_ref().ok_or("Faça uma nova análise")?;
+  map.for_each(|c|{
    let mut selected=false;
    if entries.is_some(){
-    if files.contains(c.item.id.as_str()){matched_files.insert(c.item.id.as_str());selected=true;}
+    if files.contains(c.item.id.as_str()){matched_files.insert(c.item.id.clone());selected=true;}
     // Only folders strictly below an inventoried root may be selected.
     // Compare actual path components, not string prefixes. No filesystem reads.
     if !folders.is_empty(){
      for parent in c.path.ancestors().skip(1).take_while(|p|*p!=c.root.as_path()){
-      if folders.contains(parent){matched_folders.insert(parent);selected=true;}
+      if folders.contains(parent){matched_folders.insert(parent.to_path_buf());selected=true;}
      }
     }
    }
    if id==Some(c.item.id.as_str())||category==Some(c.item.category.as_str())||selected{
-    count+=1;paths.insert(masked_path(c,&self.home,category.is_none()));
+    count+=1;paths.insert(masked_path(&c,&self.home,category.is_none()));
    }
-  }
+  })?;
   if matched_files.len()!=files.len()||matched_folders.len()!=folders.len(){return Err("A seleção mudou ou contém entradas fora da análise atual. Selecione novamente.".into());}
   if count==0{return Err("Nenhum item na análise atual".into());}
   Ok(AiPreview{paths:paths.into_iter().collect(),count})
@@ -284,7 +351,7 @@ mod privacy_tests {
   let b=candidate(root.join("private-profile/colima/basedisk"),&root,"dev:colima",&m,false);
   let other=candidate(root.join("private-profile-other/diffdisk"),&root,"dev:colima",&m,false);
   let id=a.item.id.clone();let other_id=other.item.id.clone();
-  for c in [a,b,other]{engine.candidates.lock().unwrap().insert(c.item.id.clone(),c);}
+  let db=Inventory::new().unwrap();for c in [a,b,other]{db.insert(&c).unwrap();}*engine.candidates.lock().unwrap()=Some(db);
   let entries=[AiEntry::Folder(root.join("private-profile")),AiEntry::File(id)];
   let p=engine.ai_preview(None,None,Some(&entries)).unwrap();
   assert_eq!(p.count,2);assert_eq!(p.paths,vec!["~/.colima/_lima/[oculto]/colima/basedisk","~/.colima/_lima/[oculto]/colima/diffdisk"]);
