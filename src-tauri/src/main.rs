@@ -1,4 +1,5 @@
 mod scan;
+mod ai;
 mod system;
 use std::sync::Mutex;
 use tauri::Manager;
@@ -8,5 +9,5 @@ fn main(){
   app.manage(scan::Engine::new(home));
   app.manage(Mutex::new(system::Monitor::new()));
   Ok(())
- }).invoke_handler(tauri::generate_handler![scan::scan_mac,scan::trash_selected,scan::reveal_item,system::snapshot]).run(tauri::generate_context!()).expect("MacForge failed");
+ }).invoke_handler(tauri::generate_handler![scan::scan_mac,scan::trash_selected,scan::reveal_item,system::snapshot,ai::ai_settings,ai::ai_save,ai::ai_remove,ai::ai_test,ai::ai_preview,ai::ai_analyze]).run(tauri::generate_context!()).expect("MacForge failed");
 }

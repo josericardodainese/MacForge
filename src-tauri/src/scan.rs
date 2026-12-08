@@ -122,3 +122,44 @@ mod tests{
   assert!(eligible(&candidate(file,&root,"large",&m,false)).is_err());
  }
 }
+
+#[derive(Serialize,Clone,PartialEq,Eq)]
+pub struct AiPreview {pub paths:Vec<String>,pub count:usize}
+fn masked_path(c:&Candidate,home:&Path)->String{
+ let root=if let Ok(p)=c.root.strip_prefix(home){format!("~/{}",p.display())}else{c.root.display().to_string()};
+ let relative=c.path.strip_prefix(&c.root).unwrap_or(Path::new(""));
+ let safe=["com.apple.Safari","com.apple.dt.Xcode","com.microsoft.VSCode","com.google.Chrome","com.docker.docker","org.mozilla.firefox","com.spotify.client","com.apple.finder","com.apple.SafariTechnologyPreview","Cache","Caches","Code Cache","GPUCache","CacheStorage","logs","Logs","Build","Index.noindex","ModuleCache.noindex","_cacache","content-v2","index-v5","tmp","CrashReporter","DiagnosticReports"];
+ let mut parts=Vec::new();
+ for part in relative.components().take(3){
+  let v=part.as_os_str().to_string_lossy();
+  parts.push(if safe.contains(&v.as_ref()){v.into_owned()}else{"[oculto]".into()});
+ }
+ if relative.components().count()>3{parts.push("[…]".into());}
+ if parts.is_empty(){root}else{format!("{}/{}",root,parts.join("/"))}
+}
+impl Engine {
+ pub fn ai_preview(&self,id:Option<&str>,category:Option<&str>)->Result<AiPreview,String>{
+  if id.is_some()==category.is_some(){return Err("Selecione um arquivo ou uma categoria".into());}
+  if let Some(c)=category{if !["cache","logs","xcode","npm","large","app","startup"].contains(&c){return Err("Categoria inválida".into());}}
+  let map=self.candidates.lock().map_err(|_|"Análise indisponível")?;
+  let mut paths=std::collections::BTreeSet::new();let mut count=0;
+  for c in map.values(){
+   if id==Some(c.item.id.as_str())||category==Some(c.item.category.as_str()){
+    count+=1;paths.insert(masked_path(c,&self.home));
+   }
+  }
+  if count==0{return Err("Nenhum item na análise atual".into());}
+  // Group review is deliberately a summary of unique masked paths, not a verdict on every file.
+  Ok(AiPreview{paths:paths.into_iter().collect(),count})
+ }
+}
+#[cfg(test)]
+mod privacy_tests {
+ use super::*;
+ #[test]fn masks_private_segments(){
+  let home=PathBuf::from("/Users/private-name");let root=home.join("Library/Caches");
+  let dir=tempfile::tempdir().unwrap();let f=dir.path().join("test");fs::write(&f,b"x").unwrap();
+  let c=candidate(root.join("com.microsoft.VSCode/private-project/secret.txt"),&root,"cache",&fs::metadata(f).unwrap(),true);
+  assert_eq!(masked_path(&c,&home),"~/Library/Caches/com.microsoft.VSCode/[oculto]/[oculto]");
+ }
+}
