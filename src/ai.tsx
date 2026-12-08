@@ -4,7 +4,7 @@ import {Sparkles,ShieldCheck,KeyRound,RefreshCw,X} from 'lucide-react';
 import type {Category} from './types';
 export type Provider='openai'|'anthropic'|'gemini'|'ollama'|'litellm';
 export type AiTarget={id:string;category?:never;title:string}|{category:Category;id?:never;title:string};
-type Settings={provider:Provider;model:string;hasKey:boolean;configured:boolean;baseUrl:string|null};
+export type Settings={provider:Provider;model:string;hasKey:boolean;configured:boolean;baseUrl:string|null};
 type Preview={paths:string[];count:number};
 type Advice={risk:'low'|'medium'|'high'|'unknown';explanation:string;recommendation:string};
 const providers:Record<Provider,{label:string;example:string;destination:string}>={
@@ -17,15 +17,15 @@ const providers:Record<Provider,{label:string;example:string;destination:string}
 export function initialProvider():Provider{try{const p=localStorage.getItem('macforge.ai.provider');if(p&&Object.hasOwn(providers,p))return p as Provider;}catch{}return 'openai';}
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
 const targetArgs=(t:AiTarget)=>({id:t.id??null,category:t.category??null});
-export function AiSettings({provider,onProvider,onClose}:{provider:Provider;onProvider:(p:Provider)=>void;onClose:()=>void}){
+export function AiSettings({provider,onProvider,onClose,onStatus}:{provider:Provider;onProvider:(p:Provider)=>void;onClose:()=>void;onStatus:(settings:Settings|null)=>void}){
  const [settings,setSettings]=useState<Settings|null>(null),[model,setModel]=useState(''),[baseUrl,setBaseUrl]=useState(''),[models,setModels]=useState<string[]>([]),[key,setKey]=useState(''),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true),[error,setError]=useState(''),[message,setMessage]=useState('');
  const lock=useRef(false);
- useEffect(()=>{let active=true;setLoading(true);setSettings(null);setModel('');setBaseUrl('');setModels([]);setKey('');setError('');setMessage('');invoke<Settings>('ai_settings',{providerName:provider}).then(s=>{if(active){setSettings(s);setModel(s.model);setBaseUrl(s.baseUrl??'');}}).catch(e=>{if(active)setError(err(e));}).finally(()=>{if(active)setLoading(false);});return()=>{active=false;};},[provider]);
+ useEffect(()=>{let active=true;setLoading(true);setSettings(null);setModel('');setBaseUrl('');setModels([]);setKey('');setError('');setMessage('');invoke<Settings>('ai_settings',{providerName:provider}).then(s=>{if(active){setSettings(s);setModel(s.model);setBaseUrl(s.baseUrl??'');onStatus(s);}}).catch(e=>{if(active){setError(err(e));onStatus(null);}}).finally(()=>{if(active)setLoading(false);});return()=>{active=false;};},[provider]);
  async function run(action:'save'|'test'|'remove'|'list'){if(lock.current)return;lock.current=true;setBusy(true);setMessage('');setError('');try{
-  if(action==='save'){const apiKey=key.trim()||null;setKey('');const s=await invoke<Settings>('ai_save',{providerName:provider,model,apiKey,baseUrl:provider==='litellm'?baseUrl:null});setSettings(s);setModel(s.model);setBaseUrl(s.baseUrl??'');setMessage('Configuração salva no Keychain.');}
+  if(action==='save'){const apiKey=key.trim()||null;setKey('');const s=await invoke<Settings>('ai_save',{providerName:provider,model,apiKey,baseUrl:provider==='litellm'?baseUrl:null});setSettings(s);onStatus(s);setModel(s.model);setBaseUrl(s.baseUrl??'');setMessage('Configuração salva no Keychain.');}
   if(action==='list'){const list=await invoke<string[]>('ai_list_models',{providerName:provider,apiKey:key.trim()||null,baseUrl:provider==='litellm'?baseUrl:null});setModels(list);setMessage(list.length?list.length+' modelos encontrados. Selecione um ou informe o ID manualmente.':'Nenhum modelo disponível para esta conexão.');}
   if(action==='test'){await invoke('ai_test',{providerName:provider});setMessage('Conexão validada.');}
-  if(action==='remove'){const s=await invoke<Settings>('ai_remove',{providerName:provider});setSettings(s);setModel('');setBaseUrl('');setModels([]);setKey('');setMessage('Configuração removida do Keychain.');}
+  if(action==='remove'){const s=await invoke<Settings>('ai_remove',{providerName:provider});setSettings(s);onStatus(s);setModel('');setBaseUrl('');setModels([]);setKey('');setMessage('Configuração removida do Keychain.');}
  }catch(e){setError(err(e));}finally{setBusy(false);lock.current=false;}}
  return <div className="overlay"><section className="modal ai-modal" role="dialog" aria-modal="true" aria-label="Configurações de inteligência artificial"><div className="ai-heading"><KeyRound size={24}/><h2>Configurações de IA</h2><button className="iconbtn" disabled={busy} aria-label="Fechar" onClick={onClose}><X size={20}/></button></div>
  <div className="notice"><ShieldCheck size={18}/> API Keys armazenadas no Keychain do macOS, separadas por provider. O valor salvo nunca é retornado à interface.</div>
