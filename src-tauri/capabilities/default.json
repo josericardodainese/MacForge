@@ -1,0 +1,10 @@
+{
+  "identifier": "main",
+  "description": "Local UI; no generic filesystem or shell permissions",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}
