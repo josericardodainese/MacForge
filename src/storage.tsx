@@ -3,9 +3,9 @@ import {ChevronLeft,ChevronRight,Folder,FolderOpen,File,Search,Sparkles,HardDriv
 import type {Item} from './types';
 import {bytes,sum,ratio} from './logic.mjs';
 import {storageRows,storageScope,storageBreadcrumbs} from './storage-logic.mjs';
-type Props={items:Item[];disabled:boolean;onReveal:(id:string)=>void;onAnalyze:(item:Item)=>void};
+type Props={items:Item[];mode?:'storage'|'dev';disabled:boolean;onReveal:(id:string)=>void;onAnalyze:(item:Item)=>void};
 const PAGE_SIZE=100;
-export function StorageExplorer({items,disabled,onReveal,onAnalyze}:Props){
+export function StorageExplorer({items,mode='storage',disabled,onReveal,onAnalyze}:Props){
  const [folder,setFolder]=useState<string|null>(null),[stack,setStack]=useState<(string|null)[]>([]),[filter,setFilter]=useState(''),[sort,setSort]=useState<'size'|'name'|'date'|'count'>('size'),[offset,setOffset]=useState(0);
  const scope=useMemo(()=>storageScope(items,folder),[items,folder]);
  const search=filter.trim().toLowerCase();
@@ -22,7 +22,7 @@ export function StorageExplorer({items,disabled,onReveal,onAnalyze}:Props){
  function back(){const previous=stack.at(-1)??null;setStack(s=>s.slice(0,-1));setFolder(previous);setOffset(0);}
  function jump(path:string|null){setFolder(path);setStack(path===null?[]:[null,...crumbs.filter(c=>c.path!==path&&path.startsWith(c.path+'/')).map(c=>c.path)]);setOffset(0);}
  return <section className="panel storage-panel">
- <header><div><h3>Explorador de armazenamento</h3><small>{scope.length.toLocaleString('pt-BR')} arquivos encontrados · {bytes(total)}</small></div><div className="tools"><div className="searchbox"><Search size={15}/><input aria-label="Buscar nesta pasta" placeholder="Buscar nesta pasta…" value={filter} onChange={e=>{setFilter(e.target.value);setOffset(0);}}/></div><select aria-label="Ordenar" value={sort} onChange={e=>{setSort(e.target.value as typeof sort);setOffset(0);}}><option value="size">Tamanho</option><option value="count">Arquivos</option><option value="name">Nome</option><option value="date">Modificação</option></select></div></header>
+ <header><div><h3>{mode==='dev'?'Explorador de desenvolvimento':'Explorador de armazenamento'}</h3><small>{scope.length.toLocaleString('pt-BR')} arquivos encontrados · {bytes(total)}</small></div><div className="tools"><div className="searchbox"><Search size={15}/><input aria-label="Buscar nesta pasta" placeholder="Buscar nesta pasta…" value={filter} onChange={e=>{setFilter(e.target.value);setOffset(0);}}/></div><select aria-label="Ordenar" value={sort} onChange={e=>{setSort(e.target.value as typeof sort);setOffset(0);}}><option value="size">Tamanho</option><option value="count">Arquivos</option><option value="name">Nome</option><option value="date">Modificação</option></select></div></header>
  <div className="storage-location"><button className="iconbtn" disabled={!folder||disabled} aria-label="Voltar pasta" onClick={back}><ArrowUp size={18}/></button><div className="storage-crumbs"><button className="iconbtn" disabled={disabled} onClick={()=>jump(null)}><Home size={15}/> Todas as pastas</button>{crumbs.map(c=><span key={c.path}><ChevronRight size={14}/><button className="iconbtn" disabled={disabled} onClick={()=>jump(c.path)}>{c.name}</button></span>)}</div></div>
  {folder&&<div className="storage-fullpath">{folder}</div>}
  <div className="storage-summary"><HardDrive size={16}/><span>{rows.length} {rows.length===1?'entrada':'entradas'} neste nível{search?' · '+filtered.length+' arquivos correspondentes':''}</span><b>{bytes(filteredTotal)}</b></div>
@@ -31,8 +31,8 @@ export function StorageExplorer({items,disabled,onReveal,onAnalyze}:Props){
  <td>{row.kind==='folder'?<button className="storage-open" disabled={disabled} onClick={()=>enter(row.path)}><Folder size={19}/><div><b>{row.name}</b><small>{row.path}</small></div></button>:<div className="file"><File size={17}/><div><b>{row.name}</b><small>{row.path}</small></div></div>}</td>
  <td>{row.count.toLocaleString('pt-BR')}</td><td><div className="storage-size"><b>{bytes(row.bytes)}</b><div className="storage-meter" aria-label={ratio(row.bytes,filteredTotal).toFixed(1)+'% dos resultados'}><i style={{width:ratio(row.bytes,filteredTotal)+'%'}}/></div></div></td><td>{row.modified?new Date(row.modified*1000).toLocaleDateString('pt-BR'):'—'}</td>
  <td>{row.kind==='folder'?<button className="iconbtn" disabled={disabled} aria-label={'Abrir '+row.name} onClick={()=>enter(row.path)}><ChevronRight size={19}/></button>:<div className="file-actions"><button className="ai-button" disabled={disabled} title="Analisar com IA" onClick={()=>onAnalyze(row.item)}><Sparkles size={15}/> IA</button><button className="iconbtn" title="Mostrar no Finder" aria-label={'Mostrar '+row.name+' no Finder'} disabled={disabled} onClick={()=>onReveal(row.item.id)}><FolderOpen size={17}/></button></div>}</td>
- </tr>)}</tbody></table>{!visible.length&&<div className="empty"><Folder size={32}/><p>Nenhum arquivo grande encontrado neste nível.</p></div>}</div>
+ </tr>)}</tbody></table>{!visible.length&&<div className="empty"><Folder size={32}/><p>{mode==='dev'?'Nenhum artefato encontrado neste nível.':'Nenhum arquivo grande encontrado neste nível.'}</p></div>}</div>
  <div className="pagination"><span>{rows.length?offset+1:0}–{Math.min(offset+PAGE_SIZE,rows.length)} de {rows.length}</span><button aria-label="Página anterior" disabled={!offset} onClick={()=>setOffset(n=>Math.max(0,n-PAGE_SIZE))}><ChevronLeft size={17}/></button><button aria-label="Próxima página" disabled={offset+PAGE_SIZE>=rows.length} onClick={()=>setOffset(n=>n+PAGE_SIZE)}><ChevronRight size={17}/></button></div>
- <small className="storage-note">Os totais das pastas representam apenas os arquivos de pelo menos 100 MiB encontrados na análise, não o tamanho completo das pastas.</small>
+ <small className="storage-note">{mode==='dev'?'Totais lógicos dos arquivos identificados; podem incluir dados essenciais, SDKs e discos virtuais. Nenhuma exclusão é permitida nesta seção.':'Os totais das pastas representam apenas os arquivos de pelo menos 100 MiB encontrados na análise, não o tamanho completo das pastas.'}</small>
  </section>;
 }

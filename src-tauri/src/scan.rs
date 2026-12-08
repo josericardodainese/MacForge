@@ -10,7 +10,7 @@ struct Item {id:String,name:String,path:String,root:String,category:String,bytes
 struct Candidate {item:Item,path:PathBuf,root:PathBuf,dev:u64,ino:u64,mtime:i64,mtime_nsec:i64,ctime:i64,ctime_nsec:i64}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,elapsed_ms:u128}
+pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,elapsed_ms:u128,dev_tools:Vec<crate::development::Tool>}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct TrashReport {moved:Vec<String>,failed:Vec<Failure>,bytes:u64,blocked:Vec<String>,check_error:Option<String>}
@@ -38,15 +38,19 @@ fn candidate(path:PathBuf,root:&Path,category:&str,m:&fs::Metadata,cleanable:boo
  Candidate{item,path,root:root.into(),dev:m.dev(),ino:m.ino(),mtime:m.mtime(),mtime_nsec:m.mtime_nsec(),ctime:m.ctime(),ctime_nsec:m.ctime_nsec()}
 }
 fn roots(home:&Path)->Vec<(PathBuf,&'static str,bool)>{
- [("Library/Caches","cache",true),("Library/Logs","logs",true),("Library/Developer/Xcode/DerivedData","xcode",false),(".npm/_cacache","npm",false),("Downloads","large",false),("Desktop","large",false),("Documents","large",false)].into_iter().map(|(p,c,b)|(home.join(p),c,b)).collect()
+ [("Library/Caches","cache",true),("Library/Logs","logs",true),("Downloads","large",false),("Desktop","large",false),("Documents","large",false)].into_iter().map(|(p,c,b)|(home.join(p),c,b)).collect()
 }
 fn scan(engine:&Engine)->Result<Report,String>{
  let _operation=engine.operation.lock().map_err(|e|e.to_string())?;
  let start=std::time::Instant::now();let mut visited=0;let mut skipped=0;let mut result=Vec::new();
- for (root,category,cleanable) in roots(&engine.home){
+ let dev_tools=crate::development::discover(&engine.home);
+ let dev_roots:HashSet<PathBuf>=dev_tools.iter().flat_map(|t|t.roots.iter().cloned()).collect();
+ let mut scan_roots=roots(&engine.home);
+ for t in &dev_tools {for path in &t.roots {scan_roots.push((path.clone(),t.id,false));}}
+ for (root,category,cleanable) in scan_roots{
   match root.try_exists(){Ok(true)=>{},Ok(false)=>continue,Err(_)=>{skipped+=1;continue}}
   if root.canonicalize().ok().as_ref()!=Some(&root){skipped+=1;continue}
-  for entry in WalkDir::new(&root).follow_links(false).same_file_system(true).into_iter().filter_entry(|e| e.depth()==0||!e.file_type().is_symlink() && !e.file_name().to_string_lossy().ends_with(".app") && !e.file_name().to_string_lossy().ends_with(".photoslibrary") && e.file_name()!=".git"){
+  for entry in WalkDir::new(&root).follow_links(false).same_file_system(true).into_iter().filter_entry(|e| e.depth()==0||!dev_roots.contains(e.path()) && !e.file_type().is_symlink() && !e.file_name().to_string_lossy().ends_with(".app") && !e.file_name().to_string_lossy().ends_with(".photoslibrary") && e.file_name()!=".git"){
    visited+=1;
    let e=match entry{Ok(e)=>e,Err(_)=>{skipped+=1;continue}};
    if !e.file_type().is_file(){continue}
@@ -73,7 +77,7 @@ fn scan(engine:&Engine)->Result<Report,String>{
  result.sort_by(|a,b|b.item.bytes.cmp(&a.item.bytes));
  let items=result.iter().map(|c|c.item.clone()).collect();
  *engine.candidates.lock().map_err(|e|e.to_string())?=result.into_iter().map(|c|(c.item.id.clone(),c)).collect();
- Ok(Report{items,visited,skipped,elapsed_ms:start.elapsed().as_millis()})
+ Ok(Report{items,visited,skipped,elapsed_ms:start.elapsed().as_millis(),dev_tools})
 }
 #[tauri::command]
 pub async fn scan_mac(app:AppHandle)->Result<Report,String>{
@@ -157,7 +161,7 @@ fn masked_path(c:&Candidate,home:&Path)->String{
 impl Engine {
  pub fn ai_preview(&self,id:Option<&str>,category:Option<&str>)->Result<AiPreview,String>{
   if id.is_some()==category.is_some(){return Err("Selecione um arquivo ou uma categoria".into());}
-  if let Some(c)=category{if !["cache","logs","xcode","npm","large","app","startup"].contains(&c){return Err("Categoria inválida".into());}}
+  if let Some(c)=category{if !["cache","logs","large","app","startup"].contains(&c)&&!crate::development::known_category(c){return Err("Categoria inválida".into());}}
   let map=self.candidates.lock().map_err(|_|"Análise indisponível")?;
   let mut paths=std::collections::BTreeSet::new();let mut count=0;
   for c in map.values(){

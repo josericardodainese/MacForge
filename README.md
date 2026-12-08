@@ -14,7 +14,7 @@ npm run mac:dev
 
 ## Escopo
 - Caches e logs do usuário com 14 dias ou mais: revisão individual, sem seleção inicial, envio à Lixeira.
-- Xcode DerivedData, npm cache, arquivos >100 MiB em Downloads/Desktop/Documents: inventário somente leitura.
+- Ambientes de desenvolvimento detectados e arquivos >100 MiB em Downloads/Desktop/Documents: inventário somente leitura.
 - Aplicativos e LaunchAgents/LaunchDaemons: inventário de nomes e caminhos, não determina se estão ativos.
 - CPU, RAM, swap, volumes e processos em tempo real.
 
@@ -32,3 +32,6 @@ Antes de limpar, o backend consulta os processos visíveis via sysinfo, relacion
 
 ## Explorador de armazenamento
 A tela de arquivos grandes agrupa os resultados por pasta imediatamente abaixo de Documents, Desktop e Downloads (arquivos diretamente nessas raízes continuam visíveis). É possível navegar pelos subdiretórios, voltar pela trilha de navegação, ordenar por tamanho/quantidade/nome/data e buscar no nível atual e seus descendentes. O total agregado inclui apenas arquivos grandes identificados, não todos os arquivos da pasta. As ações individuais de IA e Finder permanecem disponíveis nos arquivos. Nenhuma pasta pode ser excluída pelo explorador.
+
+## Descoberta de ambientes de desenvolvimento
+O Smart Scan detecta ferramentas por arquivos executáveis encontrados no PATH e diretórios comuns, presença de aplicativos e raízes conhecidas de dados. Inclui Xcode, simuladores iOS, npm, Docker Desktop, Homebrew, Gradle, CocoaPods, Android Studio/SDK, pnpm, Yarn, Cargo, Maven, pip, uv, Bun, Go, Deno, SwiftPM, VS Code, Playwright, Cypress, Ollama, Colima e Composer. Não executa ferramentas nem lê seus arquivos de configuração ou credenciais. Os dados encontrados não comprovam uso atual, e caminhos personalizados fora do catálogo podem não ser detectados. Raízes de desenvolvimento são excluídas da varredura geral para evitar duplicação e manter esses artefatos somente para inspeção. O explorador agrupa os arquivos por pasta, com filtro por ambiente. Discos virtuais, SDKs e modelos podem conter dados importantes e não são classificados como descartáveis. A navegação lateral fica desabilitada durante o Smart Scan, inclusive ao atualizar a análise em outra tela.
