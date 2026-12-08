@@ -13,7 +13,7 @@ struct Candidate {item:Item,path:PathBuf,root:PathBuf,dev:u64,ino:u64,mtime:i64,
 pub struct Report {items:Vec<Item>,visited:usize,skipped:usize,elapsed_ms:u128}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-pub struct TrashReport {moved:Vec<String>,failed:Vec<Failure>,bytes:u64}
+pub struct TrashReport {moved:Vec<String>,failed:Vec<Failure>,bytes:u64,blocked:Vec<String>,check_error:Option<String>}
 #[derive(Serialize)]
 struct Failure {id:String,error:String}
 pub struct Engine {home:PathBuf,candidates:Mutex<HashMap<String,Candidate>>,operation:Mutex<()>}
@@ -85,10 +85,27 @@ pub async fn trash_selected(app:AppHandle,ids:Vec<String>)->Result<TrashReport,S
   let engine=app.state::<Engine>();let _operation=engine.operation.lock().map_err(|e|e.to_string())?;
   if ids.len()>500{return Err("Selecione até 500 arquivos por operação".into())}
   let mut map=engine.candidates.lock().map_err(|e|e.to_string())?;
-  let mut report=TrashReport{moved:vec![],failed:vec![],bytes:0};let mut seen=HashSet::new();
-  for id in ids {if !seen.insert(id.clone()){continue}
-   let outcome=match map.get(&id){Some(c)=>eligible(c).and_then(|_|trash::delete(&c.path).map_err(|e|e.to_string())).map(|_|c.item.bytes),None=>Err("Item não pertence à análise atual".into())};
-   match outcome{Ok(bytes)=>{report.bytes+=bytes;map.remove(&id);report.moved.push(id)},Err(error)=>report.failed.push(Failure{id,error})}
+  let mut report=TrashReport{moved:vec![],failed:vec![],bytes:0,blocked:vec![],check_error:None};let mut seen=HashSet::new();
+  // Preflight the entire selection before moving any file. Recheck each batch
+  // to stop remaining work if an application opens during cleanup.
+  let candidates:Vec<_>=ids.iter().filter_map(|id|map.get(id)).filter(|c|eligible(c).is_ok()).collect();
+  let targets:Vec<_>=candidates.iter().map(|c|crate::guard::Target{path:c.path.clone(),root:c.root.clone()}).collect();
+  drop(candidates);
+  match crate::guard::check(&targets){
+   Ok(blocked) if !blocked.is_empty()=>{report.blocked=blocked;return Ok(report)},
+   Err(e)=>{report.check_error=Some(e);return Ok(report)},
+   _=>{}
+  }
+  let mut since_check=0usize;
+  for id in &ids {if !seen.insert(id.clone()){continue}
+   if since_check>=25 {
+    let remaining:Vec<_>=ids.iter().filter(|id|!seen.contains(*id)).chain(std::iter::once(id)).filter_map(|id|map.get(id)).filter(|c|eligible(c).is_ok()).map(|c|crate::guard::Target{path:c.path.clone(),root:c.root.clone()}).collect();
+    match crate::guard::check(&remaining){Ok(blocked) if !blocked.is_empty()=>{report.blocked=blocked;break},Err(e)=>{report.check_error=Some(e);break},_=>{}}
+    since_check=0;
+   }
+   since_check+=1;
+   let outcome=match map.get(id){Some(c)=>eligible(c).and_then(|_|trash::delete(&c.path).map_err(|e|e.to_string())).map(|_|c.item.bytes),None=>Err("Item não pertence à análise atual".into())};
+   match outcome{Ok(bytes)=>{report.bytes+=bytes;map.remove(id);report.moved.push(id.clone())},Err(error)=>report.failed.push(Failure{id:id.clone(),error})}
   }
   Ok(report)
  }).await.map_err(|e|e.to_string())?

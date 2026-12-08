@@ -1,10 +1,11 @@
 mod scan;
+mod guard;
 mod ai;
 mod system;
 use std::sync::Mutex;
 use tauri::Manager;
 fn main(){
- tauri::Builder::default().setup(|app|{
+ tauri::Builder::default().plugin(tauri_plugin_notification::init()).setup(|app|{
   let home=app.path().home_dir()?.canonicalize()?;
   app.manage(scan::Engine::new(home));
   app.manage(Mutex::new(system::Monitor::new()));
