@@ -209,41 +209,93 @@ mod tests{
 
 #[derive(Serialize,Clone,PartialEq,Eq)]
 pub struct AiPreview {pub paths:Vec<String>,pub count:usize}
-fn masked_path(c:&Candidate,home:&Path)->String{
+fn masked_path(c:&Candidate,home:&Path,focused:bool)->String{
  let root=if let Ok(p)=c.root.strip_prefix(home){format!("~/{}",p.display())}else{c.root.display().to_string()};
  let relative=c.path.strip_prefix(&c.root).unwrap_or(Path::new(""));
  let safe=["com.apple.Safari","com.apple.dt.Xcode","com.microsoft.VSCode","com.google.Chrome","com.docker.docker","org.mozilla.firefox","com.spotify.client","com.apple.finder","com.apple.SafariTechnologyPreview","Cache","Caches","Code Cache","GPUCache","CacheStorage","logs","Logs","Build","Index.noindex","ModuleCache.noindex","_cacache","content-v2","index-v5","tmp","CrashReporter","DiagnosticReports"];
+ // Only known technical names are disclosed. Never send arbitrary filenames
+ // or project identifiers, even in focused reviews.
+ let technical:&[&str]=match c.item.category.as_str(){
+  "dev:colima"=>&["colima","_config","_networks","diffdisk","basedisk","cidata.iso","vz-efi","ha.stderr.log","ha.stdout.log","lima.yaml","lima-version","ssh.config","serial.log","serialv.log","ga.sock","ha.sock","ha.pid","disk","disks"],
+  "dev:docker"=>&["Docker.raw","Docker.qcow2","data","vms","log","host","vm"],
+  "xcode"=>&["CompilationCache.noindex","generic","v8.data","v8.index","v3.actions","data.mdb","Build","Products","Intermediates.noindex","Index.noindex","DataStore","ModuleCache.noindex","Logs","SourcePackages","checkouts","repositories","artifacts"],
+  "dev:ios"=>&["data","Library","Caches","device.plist","Containers","Application","Bundle","Data","tmp","Logs"],
+  "dev:android"=>&["platform-tools","build-tools","platforms","system-images","emulator","ndk","cmdline-tools","sources","skins","avd","userdata-qemu.img","cache.img","snapshots"],
+  "npm"|"dev:pnpm"|"dev:yarn"|"dev:bun"=>&["files","index","content-v2","index-v5","tmp","metadata","node_modules","cache"],
+  "dev:gradle"=>&["modules-2","files-2.1","transforms","jars-9","wrapper","dists","build-cache-1"],
+  "dev:cargo"=>&["registry","cache","src","index","db","checkouts"],
+  _=>&[],
+ };
+ let depth=if focused{usize::MAX}else{3};
  let mut parts=Vec::new();
- for part in relative.components().take(3){
+ for part in relative.components().take(depth){
   let v=part.as_os_str().to_string_lossy();
-  parts.push(if safe.contains(&v.as_ref()){v.into_owned()}else{"[oculto]".into()});
+  parts.push(if safe.contains(&v.as_ref())||technical.contains(&v.as_ref()){v.into_owned()}else{"[oculto]".into()});
  }
- if relative.components().count()>3{parts.push("[…]".into());}
+ if relative.components().count()>depth{parts.push("[…]".into());}
  if parts.is_empty(){root}else{format!("{}/{}",root,parts.join("/"))}
 }
+#[derive(serde::Deserialize,Clone,Debug,PartialEq,Eq,Hash)]
+#[serde(tag="kind",content="value",rename_all="lowercase")]
+pub enum AiEntry{File(String),Folder(PathBuf)}
 impl Engine {
- pub fn ai_preview(&self,id:Option<&str>,category:Option<&str>)->Result<AiPreview,String>{
-  if id.is_some()==category.is_some(){return Err("Selecione um arquivo ou uma categoria".into());}
+ pub fn ai_preview(&self,id:Option<&str>,category:Option<&str>,entries:Option<&[AiEntry]>)->Result<AiPreview,String>{
+  if usize::from(id.is_some())+usize::from(category.is_some())+usize::from(entries.is_some())!=1{return Err("Selecione um arquivo, uma categoria ou entradas do explorador".into());}
   if let Some(c)=category{if !["cache","logs","large","app","startup"].contains(&c)&&!crate::development::known_category(c){return Err("Categoria inválida".into());}}
+  let mut files=HashSet::new();let mut folders=HashSet::new();
+  if let Some(entries)=entries{
+   if entries.is_empty()||entries.len()>100{return Err("Selecione de 1 a 100 entradas do explorador por vez".into());}
+   for entry in entries{match entry{
+    AiEntry::File(id)=>{files.insert(id.as_str());},
+    AiEntry::Folder(path)=>{if !path.is_absolute()||path.components().any(|c|matches!(c,std::path::Component::ParentDir|std::path::Component::CurDir)){return Err("Pasta inválida".into());}folders.insert(path.as_path());}
+   }}
+  }
   let map=self.candidates.lock().map_err(|_|"Análise indisponível")?;
   let mut paths=std::collections::BTreeSet::new();let mut count=0;
+  let mut matched_files=HashSet::new();let mut matched_folders=HashSet::new();
   for c in map.values(){
-   if id==Some(c.item.id.as_str())||category==Some(c.item.category.as_str()){
-    count+=1;paths.insert(masked_path(c,&self.home));
+   let mut selected=false;
+   if entries.is_some(){
+    if files.contains(c.item.id.as_str()){matched_files.insert(c.item.id.as_str());selected=true;}
+    // Only folders strictly below an inventoried root may be selected.
+    // Compare actual path components, not string prefixes. No filesystem reads.
+    if !folders.is_empty(){
+     for parent in c.path.ancestors().skip(1).take_while(|p|*p!=c.root.as_path()){
+      if folders.contains(parent){matched_folders.insert(parent);selected=true;}
+     }
+    }
+   }
+   if id==Some(c.item.id.as_str())||category==Some(c.item.category.as_str())||selected{
+    count+=1;paths.insert(masked_path(c,&self.home,category.is_none()));
    }
   }
+  if matched_files.len()!=files.len()||matched_folders.len()!=folders.len(){return Err("A seleção mudou ou contém entradas fora da análise atual. Selecione novamente.".into());}
   if count==0{return Err("Nenhum item na análise atual".into());}
-  // Group review is deliberately a summary of unique masked paths, not a verdict on every file.
   Ok(AiPreview{paths:paths.into_iter().collect(),count})
  }
 }
 #[cfg(test)]
 mod privacy_tests {
  use super::*;
+ #[test]fn focused_colima_selection_preserves_known_names_and_boundaries(){
+  let d=tempfile::tempdir().unwrap();let home=d.path().canonicalize().unwrap();let engine=Engine::new(home.clone());
+  let root=home.join(".colima/_lima");let sample=d.path().join("metadata");fs::write(&sample,b"x").unwrap();let m=fs::metadata(sample).unwrap();
+  let a=candidate(root.join("private-profile/colima/diffdisk"),&root,"dev:colima",&m,false);
+  let b=candidate(root.join("private-profile/colima/basedisk"),&root,"dev:colima",&m,false);
+  let other=candidate(root.join("private-profile-other/diffdisk"),&root,"dev:colima",&m,false);
+  let id=a.item.id.clone();let other_id=other.item.id.clone();
+  for c in [a,b,other]{engine.candidates.lock().unwrap().insert(c.item.id.clone(),c);}
+  let entries=[AiEntry::Folder(root.join("private-profile")),AiEntry::File(id)];
+  let p=engine.ai_preview(None,None,Some(&entries)).unwrap();
+  assert_eq!(p.count,2);assert_eq!(p.paths,vec!["~/.colima/_lima/[oculto]/colima/basedisk","~/.colima/_lima/[oculto]/colima/diffdisk"]);
+  assert_eq!(engine.ai_preview(Some(&other_id),None,None).unwrap().count,1);
+  assert!(engine.ai_preview(None,None,Some(&[AiEntry::Folder(home)])).is_err());
+  assert!(engine.ai_preview(None,None,Some(&[AiEntry::File("stale".into())])).is_err());
+ }
  #[test]fn masks_private_segments(){
   let home=PathBuf::from("/Users/private-name");let root=home.join("Library/Caches");
   let dir=tempfile::tempdir().unwrap();let f=dir.path().join("test");fs::write(&f,b"x").unwrap();
   let c=candidate(root.join("com.microsoft.VSCode/private-project/secret.txt"),&root,"cache",&fs::metadata(f).unwrap(),true);
-  assert_eq!(masked_path(&c,&home),"~/Library/Caches/com.microsoft.VSCode/[oculto]/[oculto]");
+  assert_eq!(masked_path(&c,&home,true),"~/Library/Caches/com.microsoft.VSCode/[oculto]/[oculto]");
  }
 }

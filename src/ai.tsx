@@ -3,7 +3,8 @@ import {invoke} from '@tauri-apps/api/core';
 import {Sparkles,ShieldCheck,KeyRound,RefreshCw,X} from 'lucide-react';
 import type {Category} from './types';
 export type Provider='openai'|'anthropic'|'gemini'|'ollama'|'litellm';
-export type AiTarget={id:string;category?:never;title:string}|{category:Category;id?:never;title:string};
+export type AiEntry={kind:'file'|'folder';value:string};
+export type AiTarget=({id:string;category?:never;entries?:never}|{category:Category;id?:never;entries?:never}|{entries:AiEntry[];id?:never;category?:never})&{title:string};
 export type Settings={provider:Provider;model:string;hasKey:boolean;configured:boolean;baseUrl:string|null};
 type Preview={paths:string[];count:number};
 type Advice={risk:'low'|'medium'|'high'|'unknown';explanation:string;recommendation:string};
@@ -16,7 +17,7 @@ const providers:Record<Provider,{label:string;example:string;destination:string}
 };
 export function initialProvider():Provider{try{const p=localStorage.getItem('macforge.ai.provider');if(p&&Object.hasOwn(providers,p))return p as Provider;}catch{}return 'openai';}
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
-const targetArgs=(t:AiTarget)=>({id:t.id??null,category:t.category??null});
+const targetArgs=(t:AiTarget)=>({id:t.id??null,category:t.category??null,entries:t.entries??null});
 export function AiSettings({provider,onProvider,onClose,onStatus}:{provider:Provider;onProvider:(p:Provider)=>void;onClose:()=>void;onStatus:(settings:Settings|null)=>void}){
  const [settings,setSettings]=useState<Settings|null>(null),[model,setModel]=useState(''),[baseUrl,setBaseUrl]=useState(''),[models,setModels]=useState<string[]>([]),[key,setKey]=useState(''),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true),[error,setError]=useState(''),[message,setMessage]=useState('');
  const lock=useRef(false);
@@ -47,7 +48,7 @@ export function AiReview({provider,target,onClose,onSettings}:{provider:Provider
  return <div className="overlay"><section className="modal ai-modal" role="dialog" aria-modal="true" aria-label="Analisar com inteligência artificial"><div className="ai-heading"><Sparkles size={24}/><h2>Analisar com IA</h2><button className="iconbtn" disabled={busy} aria-label="Fechar" onClick={onClose}><X size={20}/></button></div><p className="ai-target">{target.title}</p>
  <div className="notice"><ShieldCheck size={18}/> Análise consultiva, não autorização de exclusão. A IA não altera arquivos nem marca itens para limpeza.</div>
  {loading&&<p>Preparando caminhos anonimizados…</p>}
- {preview&&<><div className="ai-preview-title"><b>{preview.count.toLocaleString('pt-BR')} itens · {preview.paths.length} padrões únicos</b><small>Destino: {provider==='litellm'?settings?.baseUrl??'Proxy não configurado':providers[provider].destination}</small></div><pre className="ai-paths">{JSON.stringify(preview.paths,null,2)}</pre><p>Somente os caminhos acima e instruções de classificação serão enviados. Nomes desconhecidos são ocultados. Nenhum conteúdo de arquivo é lido para a IA. {target.category?'A recomendação é sobre o grupo, não sobre cada arquivo.':''}</p></>}
+ {preview&&<><div className="ai-preview-title"><b>{preview.count.toLocaleString('pt-BR')} itens · {preview.paths.length} padrões únicos</b><small>Destino: {provider==='litellm'?settings?.baseUrl??'Proxy não configurado':providers[provider].destination}</small></div><pre className="ai-paths">{JSON.stringify(preview.paths,null,2)}</pre><p>Somente os caminhos acima e instruções de classificação serão enviados. Nomes desconhecidos são ocultados. Nenhum conteúdo de arquivo é lido para a IA. {target.category||target.entries?'A recomendação é sobre os padrões enviados; arquivos com o mesmo caminho anonimizado são agrupados.':''}</p></>}
  {error&&<div className="alert danger" role="alert">{error}</div>}
  {advice&&<div className="ai-advice"><b>Risco estimado: {{low:'Baixo',medium:'Moderado',high:'Alto',unknown:'Indeterminado'}[advice.risk]}</b><p>{advice.explanation}</p><b>Recomendação</b><p>{advice.recommendation}</p><small>Valide manualmente. Risco baixo não significa que a exclusão seja segura.</small></div>}
  <div className="modalactions"><button disabled={busy} onClick={onClose}>Fechar</button>{!settings?.configured&&!loading?<button onClick={onSettings}>Configurar provider</button>:<button className="primary" disabled={!preview||!settings?.configured||busy||loading} onClick={()=>void analyze()}>{busy?<RefreshCw className="spin" size={17}/>:<Sparkles size={17}/>} {busy?'Analisando…':advice?'Analisar novamente':'Confirmar envio e analisar'}</button>}</div>
