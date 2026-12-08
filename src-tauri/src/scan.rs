@@ -240,7 +240,7 @@ fn masked_path(c:&Candidate,home:&Path,focused:bool)->String{
 pub enum AiEntry{File(String),Folder(PathBuf)}
 impl Engine {
  pub fn ai_preview(&self,id:Option<&str>,category:Option<&str>,entries:Option<&[AiEntry]>)->Result<AiPreview,String>{
-  if usize::from(id.is_some())+usize::from(category.is_some())+usize::from(entries.is_some())!=1{return Err("Selecione um arquivo, uma categoria ou entradas do explorador".into());}
+  if (id.is_some() as usize)+(category.is_some() as usize)+(entries.is_some() as usize)!=1{return Err("Selecione um arquivo, uma categoria ou entradas do explorador".into());}
   if let Some(c)=category{if !["cache","logs","large","app","startup"].contains(&c)&&!crate::development::known_category(c){return Err("Categoria inválida".into());}}
   let mut files=HashSet::new();let mut folders=HashSet::new();
   if let Some(entries)=entries{
