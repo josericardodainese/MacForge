@@ -6,13 +6,16 @@ mod system;
 use tauri::{Manager,WindowEvent,RunEvent,menu::{Menu,MenuItem,PredefinedMenuItem},tray::TrayIconBuilder};
 fn show_main(app:&tauri::AppHandle){
  if let Some(window)=app.get_webview_window("main"){
+  // Keep the activation policy stable for the entire app lifetime.
   #[cfg(target_os="macos")]
-  let _=app.set_activation_policy(tauri::ActivationPolicy::Regular);
+  let _=app.show();
   let _=window.show();let _=window.unminimize();let _=window.set_focus();
  }
 }
 fn main(){
  let app=tauri::Builder::default().plugin(tauri_plugin_notification::init()).setup(|app|{
+  #[cfg(target_os="macos")]
+  app.set_activation_policy(tauri::ActivationPolicy::Regular);
   let home=app.path().home_dir()?.canonicalize()?;
   app.manage(scan::Engine::new(home));
   app.manage(system::BackgroundMonitor::new());
@@ -32,11 +35,10 @@ fn main(){
  }).on_window_event(|window,event|{
   if window.label()=="main"{
    if let WindowEvent::CloseRequested{api,..}=event{
+    // The native close request is the only automatic hide trigger.
+    // Never hide on Focused(false) or change the activation policy at runtime.
     api.prevent_close();
-    if window.hide().is_ok(){
-     #[cfg(target_os="macos")]
-     let _=window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
-    }
+    if let Err(error)=window.hide(){eprintln!("MacForge close-to-tray: {error}");}
    }
   }
  }).invoke_handler(tauri::generate_handler![scan::scan_mac,scan::cancel_scan,scan::trash_selected,scan::reveal_item,system::snapshot,system::set_memory_alerts,ai::ai_list_models,ai::ai_settings,ai::ai_save,ai::ai_remove,ai::ai_test,ai::ai_preview,ai::ai_analyze]).build(tauri::generate_context!()).expect("MacForge failed");
