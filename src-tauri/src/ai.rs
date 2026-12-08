@@ -54,6 +54,7 @@ fn connection(p:&str,base_url:Option<String>,api_key:Option<String>)->Result<(Op
  let key=if p=="ollama"{String::new()}else if let Some(k)=api_key.filter(|k|!k.trim().is_empty()){k.trim().to_owned()}else{
   match read(p)?{Some(c) if c.base_url==base=>c.key,Some(c) if p=="litellm"&&!c.key.is_empty()=>return Err("A URL mudou. Informe a chave do novo proxy ou remova a configuração anterior.".into()),_=>String::new()}
  };
+ if key.to_ascii_lowercase().starts_with("bearer ")||key.starts_with("{env:"){return Err("Informe somente o valor da API Key, sem Bearer ou referência a variável de ambiente".into());}
  if (p!="ollama"&&p!="litellm"&&key.is_empty())||key.len()>4096||key.bytes().any(|b|b.is_ascii_control()||!b.is_ascii()){return Err("Informe uma API Key válida".into());}
  Ok((base,key))
 }
@@ -73,11 +74,36 @@ pub fn ai_remove(provider_name:String)->Result<Settings,String>{
  match delete_generic_password(SERVICE,p){Ok(())=>{},Err(e) if e.code()==-25300=>{},Err(_)=>return Err("Não foi possível remover do Keychain".into())}
  status(p)
 }
+fn http_client(p:&str,base:Option<&str>,timeout:u64)->Result<reqwest::Client,String>{
+ let local=p=="ollama"||base.and_then(|s|reqwest::Url::parse(s).ok()).is_some_and(|u|matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]")));
+ let mut headers=reqwest::header::HeaderMap::new();
+ headers.insert(reqwest::header::ACCEPT,reqwest::header::HeaderValue::from_static("application/json"));
+ let builder=reqwest::Client::builder().timeout(Duration::from_secs(timeout)).connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).user_agent(concat!("MacForge/",env!("CARGO_PKG_VERSION"))).default_headers(headers);
+ // Respect the configured system/environment proxy for remote HTTPS.
+ // Local inference must never be routed through an external proxy.
+ let builder=if local{builder.no_proxy()}else{builder};
+ builder.build().map_err(|_|"Falha ao criar cliente HTTP".into())
+}
+fn http_failure(action:&str,status:reqwest::StatusCode)->String{
+ let hint=match status.as_u16(){
+  401=>" Confira a API Key (somente o valor do token, sem prefixo Bearer).",
+  403=>" Acesso recusado pelo gateway. Confira a chave, permissões e proxy/VPN corporativo. A URL deve ser a mesma usada pelo cliente autorizado.",
+  407=>" Autenticação exigida pelo proxy de rede.",
+  429=>" Limite de requisições atingido.",
+  _=>" Verifique configuração e disponibilidade do provider."
+ };
+ format!("{action}: HTTP {}.{hint}",status.as_u16())
+}
+fn model_id_allowed(p:&str,row:&Value)->bool{
+ // Unknown mode is retained for older gateways; explicit non-chat modes
+ // and known zero output capacity are not suitable for this feature.
+ p!="litellm"||(row.get("mode").and_then(Value::as_str).is_none_or(|m|m=="chat")&&row.get("max_output_tokens").and_then(Value::as_u64)!=Some(0))
+}
 async fn request(p:&str,prompt:&str,data:&str)->Result<String,String>{
  let p=provider(p)?;
  let c=read(p)?.ok_or("Configure o provider em Inteligência artificial")?;
  let key=Zeroizing::new(c.key);
- let client=reqwest::Client::builder().timeout(Duration::from_secs(90)).connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).no_proxy().build().map_err(|_|"Falha ao criar cliente HTTP")?;
+ let client=http_client(p,c.base_url.as_deref(),90)?;
  let messages=json!([{"role":"system","content":prompt},{"role":"user","content":data}]);
  let req=match p{
   "openai"=>client.post("https://api.openai.com/v1/chat/completions").bearer_auth(key.as_str()).json(&json!({"model":c.model,"messages":messages,"response_format":{"type":"json_object"},"max_completion_tokens":1200})),
@@ -92,7 +118,7 @@ async fn request(p:&str,prompt:&str,data:&str)->Result<String,String>{
   _=>return Err("Provider inválido".into())
  };
  let mut response=req.send().await.map_err(|_|"Não foi possível conectar ao provider (rede ou timeout)")?;
- if !response.status().is_success(){return Err(format!("Provider retornou HTTP {}. Verifique chave, modelo, saldo e disponibilidade.",response.status().as_u16()));}
+ if !response.status().is_success(){return Err(http_failure("Falha na geração",response.status()));}
  let mut raw=Vec::new();
  while let Some(chunk)=response.chunk().await.map_err(|_|"Falha ao receber resposta")?{if raw.len()+chunk.len()>2_000_000{return Err("Resposta excede limite de segurança".into());}raw.extend_from_slice(&chunk);}
  let v:Value=serde_json::from_slice(&raw).map_err(|_|"Resposta JSON inválida")?;
@@ -101,7 +127,7 @@ async fn request(p:&str,prompt:&str,data:&str)->Result<String,String>{
 }
 async fn model_page(req:reqwest::RequestBuilder)->Result<Value,String>{
  let mut response=req.send().await.map_err(|_|"Falha de conexão ao listar modelos")?;
- if !response.status().is_success(){return Err(format!("Falha ao listar modelos: HTTP {}",response.status().as_u16()));}
+ if !response.status().is_success(){return Err(http_failure("Falha ao listar modelos",response.status()));}
  let mut raw=Vec::new();
  while let Some(chunk)=response.chunk().await.map_err(|_|"Falha ao ler lista de modelos")?{
   if raw.len()+chunk.len()>4_000_000{return Err("Lista de modelos excede o tamanho permitido".into());}
@@ -113,7 +139,7 @@ async fn model_page(req:reqwest::RequestBuilder)->Result<Value,String>{
 pub async fn ai_list_models(provider_name:String,api_key:Option<String>,base_url:Option<String>)->Result<Vec<String>,String>{
  let p=provider(&provider_name)?;
  let (base,key)=connection(p,base_url,api_key)?;let key=Zeroizing::new(key);
- let client=reqwest::Client::builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).no_proxy().build().map_err(|_|"Falha ao criar cliente HTTP")?;
+ let client=http_client(p,base.as_deref(),30)?;
  let mut ids=std::collections::BTreeSet::new();let mut tokens=std::collections::HashSet::new();let mut cursor:Option<String>=None;
  for _ in 0..100{
   let req=match p{
@@ -127,6 +153,7 @@ pub async fn ai_list_models(provider_name:String,api_key:Option<String>,base_url
   let v=model_page(req).await?;
   let rows=v.get(if matches!(p,"gemini"|"ollama"){"models"}else{"data"}).and_then(Value::as_array).ok_or("Formato da lista de modelos inesperado")?;
   for row in rows{
+   if !model_id_allowed(p,row){continue;}
    if p=="gemini"&&!row.get("supportedGenerationMethods").and_then(Value::as_array).is_some_and(|a|a.iter().any(|m|m.as_str()==Some("generateContent"))){continue;}
    if let Some(id)=row.get(if matches!(p,"gemini"|"ollama"){"name"}else{"id"}).and_then(Value::as_str){
     let id=if p=="gemini"{id.strip_prefix("models/").unwrap_or(id)}else{id};
@@ -167,4 +194,4 @@ pub async fn ai_analyze(app:AppHandle,provider_name:String,id:Option<String>,cat
  parse(&request(&provider_name,PROMPT,&data).await?)
 }
 #[cfg(test)]
-mod tests{use super::*;#[test]fn proxy_url_validation(){assert_eq!(proxy_base("http://localhost:4000/").unwrap(),"http://localhost:4000/v1");assert_eq!(proxy_base("https://gateway.example/proxy/v1").unwrap(),"https://gateway.example/proxy/v1");assert!(proxy_base("http://example.com").is_err());assert!(proxy_base("https://secret@gateway.example").is_err());assert!(proxy_base("https://gateway.example/v1/models").is_err());}#[test]fn response_validation(){assert!(parse(r#"{"risk":"low","explanation":"cache provável","recommendation":"revisar"}"#).is_ok());assert!(parse(r#"{"risk":"safe","explanation":"x","recommendation":"x"}"#).is_err());}#[test]fn model_validation(){assert!(check_model("gpt-4.1-mini"));assert!(!check_model("test?key=x"));}}
+mod tests{use super::*;#[test]fn litellm_filters_non_chat(){assert!(model_id_allowed("litellm",&json!({"id":"alias","mode":"chat","max_output_tokens":1000})));assert!(!model_id_allowed("litellm",&json!({"mode":"embedding"})));assert!(!model_id_allowed("litellm",&json!({"max_output_tokens":0})));assert!(model_id_allowed("litellm",&json!({"id":"legacy"})));}#[test]fn proxy_url_validation(){assert_eq!(proxy_base("http://localhost:4000/").unwrap(),"http://localhost:4000/v1");assert_eq!(proxy_base("https://gateway.example/proxy/v1").unwrap(),"https://gateway.example/proxy/v1");assert!(proxy_base("http://example.com").is_err());assert!(proxy_base("https://secret@gateway.example").is_err());assert!(proxy_base("https://gateway.example/v1/models").is_err());}#[test]fn response_validation(){assert!(parse(r#"{"risk":"low","explanation":"cache provável","recommendation":"revisar"}"#).is_ok());assert!(parse(r#"{"risk":"safe","explanation":"x","recommendation":"x"}"#).is_err());}#[test]fn model_validation(){assert!(check_model("gpt-4.1-mini"));assert!(!check_model("test?key=x"));}}
